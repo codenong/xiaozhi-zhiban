@@ -89,7 +89,26 @@ static void do_encode_send(audio_recorder_module_t *rec)
     {
         if (rec->sending)
         {
-            protocol_handler_send_audio(rec->proto, rec->opus_output_buf, opus_len);
+            static int s_st_frames = 0, s_st_ok = 0, s_st_err = 0;
+            static long long s_st_abs = 0;
+            for (int k = 0; k < RECORDER_FRAME_SIZE; k++)
+            {
+                int v = rec->mic_sample_buf[k];
+                s_st_abs += (v < 0) ? -v : v;
+            }
+            int sret = protocol_handler_send_audio(rec->proto, rec->opus_output_buf, opus_len);
+            if (sret == 0) s_st_ok++;
+            else s_st_err++;
+            if (++s_st_frames >= 100)
+            {
+                int qlen = rec->proto ? rec->proto->send_queue_count : -1;
+                PLOG_I("REC-STAT", "100帧(6s): avg_in=%lld send_ok=%d send_err=%d q_len=%d",
+                       s_st_abs / (100LL * RECORDER_FRAME_SIZE), s_st_ok, s_st_err, qlen);
+                s_st_frames = 0;
+                s_st_ok = 0;
+                s_st_err = 0;
+                s_st_abs = 0;
+            }
         }
         else if (audio_precache_is_active(&rec->precache))
         {
