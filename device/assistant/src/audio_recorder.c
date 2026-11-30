@@ -77,6 +77,15 @@ static void do_encode_send(audio_recorder_module_t *rec)
         }
     }
 
+    /* +6dB (2x) 数字增益(放在噪声门限之后，不影响 Speaking 防打断阈值) */
+    for (int i = 0; i < rec->frame_count; i++)
+    {
+        int32_t s = (int32_t)rec->mic_sample_buf[i] * 2;
+        if (s > 32767) s = 32767;
+        else if (s < -32768) s = -32768;
+        rec->mic_sample_buf[i] = (int16_t)s;
+    }
+
     int opus_len = opus_encode((OpusEncoder *)rec->opus_encoder,
                                rec->mic_sample_buf,
                                rec->frame_count,
