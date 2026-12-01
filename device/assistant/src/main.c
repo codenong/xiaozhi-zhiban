@@ -2447,6 +2447,7 @@ static void on_state_changed(xiaozhi_state_t from, xiaozhi_state_t to, void *use
         }
         break;
     case kStateSpeaking:
+        app->last_tts_audio_ms = now;
         app->recorder_mod.noise_gate_thresh = ini_cfg_get_speak_gate();
         app->recorder_mod.gate_hold_frames = 0;
         PLOG_I("STATE", "Speaking: 播放TTS语音 (模式=%s)",
@@ -2634,7 +2635,7 @@ static void check_timeouts(app_context_t *app)
         if (app->tts_suspended || g_suspend_q.draining || app->dual_ws_reminder_running ||
             (app->last_tts_audio_ms > 0 && now - app->last_tts_audio_ms < SPEAK_TIMEOUT_MS))
         {
-            app->state_enter_time_ms = now - SPEAK_TIMEOUT_MS;
+            app->state_enter_time_ms = now;
         }
         else if (now - app->state_enter_time_ms > SPEAK_TIMEOUT_MS)
         {
