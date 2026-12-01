@@ -77,13 +77,61 @@ static void do_encode_send(audio_recorder_module_t *rec)
         }
     }
 
-    /* +6dB (2x) 数字增益(放在噪声门限之后，不影响 Speaking 防打断阈值) */
-    for (int i = 0; i < rec->frame_count; i++)
+    /* 环境底噪自适应 AGC (Q8定点: 256=1.0x, 640=2.5x) + 峰值防削波 */
+    static int s_noise_floor = 40;
+    static int s_gain_q8 = 512;
+    int apply_q8 = 256;
+    if (rec->frame_count > 0)
     {
-        int32_t s = (int32_t)rec->mic_sample_buf[i] * 2;
-        if (s > 32767) s = 32767;
-        else if (s < -32768) s = -32768;
-        rec->mic_sample_buf[i] = (int16_t)s;
+        long long agc_sum = 0;
+        int max_abs = 0;
+        for (int i = 0; i < rec->frame_count; i++)
+        {
+            int v = rec->mic_sample_buf[i];
+            int av = (v < 0) ? -v : v;
+            agc_sum += av;
+            if (av > max_abs) max_abs = av;
+        }
+        int frame_avg = (int)(agc_sum / rec->frame_count);
+
+        if (gate == 0 && rec->sending)
+        {
+            if (frame_avg < s_noise_floor)
+                s_noise_floor = (s_noise_floor * 7 + frame_avg) / 8;
+            else if (frame_avg < (s_noise_floor * 5) / 2)
+                s_noise_floor = (s_noise_floor * 31 + frame_avg) / 32;
+            if (s_noise_floor < 15) s_noise_floor = 15;
+            if (s_noise_floor > 500) s_noise_floor = 500;
+
+            int target_q8;
+            if (s_noise_floor <= 50)
+                target_q8 = 640;       /* 安静环境: 2.5x */
+            else if (s_noise_floor >= 140)
+                target_q8 = 256;       /* 吵闹环境: 1.0x */
+            else
+                target_q8 = 640 - (s_noise_floor - 50) * (640 - 256) / (140 - 50);
+
+            s_gain_q8 = (s_gain_q8 * 7 + target_q8) / 8;
+            apply_q8 = s_gain_q8;
+        }
+
+        if (apply_q8 > 256 && max_abs > 0)
+        {
+            int max_q8 = (30000 * 256) / max_abs;
+            if (max_q8 < 256) max_q8 = 256;
+            if (apply_q8 > max_q8) apply_q8 = max_q8;
+        }
+
+        if (apply_q8 != 256)
+        {
+            for (int i = 0; i < rec->frame_count; i++)
+            {
+                int32_t s = ((int32_t)rec->mic_sample_buf[i] * apply_q8) >> 8;
+                if (s > 32767) s = 32767;
+                else if (s < -32768) s = -32768;
+                rec->mic_sample_buf[i] = (int16_t)s;
+            }
+        }
     }
 
     int opus_len = opus_encode((OpusEncoder *)rec->opus_encoder,
@@ -111,8 +159,10 @@ static void do_encode_send(audio_recorder_module_t *rec)
             if (++s_st_frames >= 100)
             {
                 int qlen = rec->proto ? rec->proto->send_queue_count : -1;
-                PLOG_I("REC-STAT", "100帧(6s): avg_in=%lld send_ok=%d send_err=%d q_len=%d",
-                       s_st_abs / (100LL * RECORDER_FRAME_SIZE), s_st_ok, s_st_err, qlen);
+                PLOG_I("REC-STAT", "100帧(6s): avg_in=%lld nf=%d gain=%d.%02dx send_ok=%d send_err=%d q_len=%d",
+                       s_st_abs / (100LL * RECORDER_FRAME_SIZE), s_noise_floor,
+                       s_gain_q8 / 256, (s_gain_q8 % 256) * 100 / 256,
+                       s_st_ok, s_st_err, qlen);
                 s_st_frames = 0;
                 s_st_ok = 0;
                 s_st_err = 0;
