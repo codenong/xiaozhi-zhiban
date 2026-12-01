@@ -12,6 +12,7 @@
 
 #include "api_server.h"
 #include "app_context.h"
+#include "ini_config.h"
 #include "xiaozhi_config.h"
 #include "plog.h"
 #include "state_machine.h"
@@ -393,12 +394,7 @@ void api_server_check_commands(void)
                     PLOG_I(TAG, "mcp_endpoint 已清空");
                 }
                 api_server_write_config();
-                FILE *mfp = fopen("/var/upgrade/.mcp_endpoint", "w");
-                if (mfp)
-                {
-                    fprintf(mfp, "%s\n", mcp_endpoint);
-                    fclose(mfp);
-                }
+                ini_config_set("network", "mcp_endpoint", mcp_endpoint);
             }
         }
         {
@@ -415,12 +411,7 @@ void api_server_check_commands(void)
                     g_app.listening_mode = new_mode;
                     PLOG_I(TAG, "listening_mode 配置已更新: %s", mode_str);
                     api_server_write_config();
-                    FILE *mfp = fopen("/var/upgrade/.listening_mode", "w");
-                    if (mfp)
-                    {
-                        fprintf(mfp, "%s\n", mode_str);
-                        fclose(mfp);
-                    }
+                    ini_config_set("audio", "listening_mode", mode_str);
                 }
             }
         }
@@ -434,12 +425,7 @@ void api_server_check_commands(void)
                     g_app.aec_mode = new_aec;
                     PLOG_I(TAG, "aec_mode updated: %s (下次会话生效)", aec_str);
                     api_server_write_config();
-                    FILE *afp = fopen("/var/upgrade/.aec_mode", "w");
-                    if (afp)
-                    {
-                        fprintf(afp, "%s\n", new_aec ? "cloud" : "local");
-                        fclose(afp);
-                    }
+                    ini_config_set("audio", "aec_mode", new_aec ? "1" : "0");
                 }
             }
         }
@@ -448,12 +434,7 @@ void api_server_check_commands(void)
             if (parse_json_int(buf, "boot_push_disable", &val) == 0 && val >= 0 && val <= 1)
             {
                 extern int boot_push_disable_enabled(void);
-                FILE *bfp = fopen("/var/upgrade/.boot_push_disable", "w");
-                if (bfp)
-                {
-                    fprintf(bfp, "%d\n", val);
-                    fclose(bfp);
-                }
+                ini_config_set("system", "boot_push_disable", val ? "1" : "0");
                 PLOG_I(TAG, "boot_push_disable=%d 已持久化 (60s内或重启后生效)", val);
                 api_server_write_config();
             }

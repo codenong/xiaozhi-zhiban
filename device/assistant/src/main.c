@@ -64,6 +64,7 @@
 #include "mcp_handler.h"
 #include "api_server.h"
 #include "app_context.h"
+#include "ini_config.h"
 
 /* 解决某些工具链缺少 __nan 链接符号的问题 */
 int __isnan(double x) { return x != x; }
@@ -1494,7 +1495,8 @@ static void on_proto_json(const char *json, size_t len, void *user_data)
                     if (music_player_has_deferred() || app->resume_music_after_reminder || resume_after_tts)
                     {
                         PLOG_I("MUSIC", "TTS 播完且有待播/需续播音乐，立即起播并保持监听 10s");
-                        app->music_grace_deadline_ms = get_time_ms() + 10000;
+                        int gm = ini_cfg_get_music_grace_ms();
+                        app->music_grace_deadline_ms = (gm > 0) ? (get_time_ms() + (uint64_t)gm) : 0;
                         state_machine_transition(&app->sm, kStateListening);
                         music_player_on_idle();
                         if ((app->resume_music_after_reminder || resume_after_tts) &&
@@ -2445,17 +2447,8 @@ static void on_state_changed(xiaozhi_state_t from, xiaozhi_state_t to, void *use
         }
         break;
     case kStateSpeaking:
-        {
-            int gate = 600;
-            FILE *gfp = fopen("/var/upgrade/.speak_gate", "r");
-            if (gfp) {
-                int v = 0;
-                if (fscanf(gfp, "%d", &v) == 1 && v >= 0) gate = v;
-                fclose(gfp);
-            }
-            app->recorder_mod.noise_gate_thresh = gate;
-            app->recorder_mod.gate_hold_frames = 0;
-        }
+        app->recorder_mod.noise_gate_thresh = ini_cfg_get_speak_gate();
+        app->recorder_mod.gate_hold_frames = 0;
         PLOG_I("STATE", "Speaking: 播放TTS语音 (模式=%s)",
                app->listening_mode == LISTENING_MODE_REALTIME ? "realtime" : "autostop");
         watchdog_set_timeout(&app->watchdog, WD_TIMEOUT_ACTIVE);
@@ -2724,7 +2717,9 @@ static void *local_wakeup_chime_thread(void *arg)
 
 static void play_local_wakeup_sound(void)
 {
-    if (platform_media_play_file("/var/upgrade/wakeup.mp3") == 0)
+    char snd_path[256] = {0};
+    ini_cfg_get_wakeup_sound(snd_path, sizeof(snd_path));
+    if (snd_path[0] && platform_media_play_file(snd_path) == 0)
         return;
     if (platform_media_play_file("/var/upgrade/wakeup.wav") == 0)
         return;
@@ -3287,7 +3282,9 @@ int main(int argc, char *argv[])
     /* 默认 AutoStop(2026-08-29 用户决策): Realtime 依赖的本地 NLMS 回声消除
      * 效果有限(X14 终论: 原生持续 AEC 输出接口不存在, 软方案已达上限),
      * Realtime 双讲场景回声残留影响体验; AutoStop 打断走唤醒词更可靠. */
-    g_app.listening_mode = LISTENING_MODE_REALTIME;
+    ini_config_init();
+    g_app.listening_mode = ini_cfg_get_listening_mode() ? LISTENING_MODE_REALTIME : LISTENING_MODE_AUTOSTOP;
+    g_app.aec_mode = ini_cfg_get_aec_mode();
     app->precache_enabled = read_precache_enabled();
     PLOG_I("INIT", "音频预缓存: %s", app->precache_enabled ? "已启用" : "已禁用");
     read_custom_ws_url(app->custom_ws_url, sizeof(app->custom_ws_url));
@@ -3358,24 +3355,9 @@ int main(int argc, char *argv[])
         }
     }
 
+    if (ini_cfg_get_mcp_endpoint(app->config.mcp_endpoint, sizeof(app->config.mcp_endpoint)))
     {
-        FILE *mfp = fopen("/var/upgrade/.mcp_endpoint", "r");
-        if (mfp)
-        {
-            char mline[512] = {0};
-            if (fgets(mline, sizeof(mline), mfp))
-            {
-                int mlen = strlen(mline);
-                while (mlen > 0 && (mline[mlen - 1] == '\n' || mline[mlen - 1] == '\r'))
-                    mline[--mlen] = '\0';
-                if (mline[0])
-                {
-                    strncpy(app->config.mcp_endpoint, mline, sizeof(app->config.mcp_endpoint) - 1);
-                    PLOG_I("INIT", "已加载缓存的MCP接入点: %s", app->config.mcp_endpoint);
-                }
-            }
-            fclose(mfp);
-        }
+        PLOG_I("INIT", "已加载ini MCP接入点: %s", app->config.mcp_endpoint);
     }
 
     {
@@ -3908,7 +3890,7 @@ int main(int argc, char *argv[])
                             app->wakeup_start_time_ms = get_time_ms();
                             {
                                 static int boot_auto_listen_done = 0;
-                                if (!boot_auto_listen_done && app->ota_config_received &&
+                                if (!boot_auto_listen_done && ini_cfg_get_boot_auto_listen() && app->ota_config_received &&
                                     !app->needs_activation && config_manager_check_wifi())
                                 {
                                     boot_auto_listen_done = 1;
@@ -3963,6 +3945,7 @@ int main(int argc, char *argv[])
             if (now_ms - last_slow_check_ms >= 2000)
             {
                 last_slow_check_ms = now_ms;
+                ini_config_poll_reload();
                 api_server_check_commands();
                 use_limit_tick(); /* 空闲态跨日解锁(达限锁自锁事故 2026-10-09) */
 

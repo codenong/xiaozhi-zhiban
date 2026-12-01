@@ -12,6 +12,7 @@
 
 #include "wakeup_module.h"
 #include "music_player.h"
+#include "ini_config.h"
 #include "xiaozhi_config.h"
 #include "reverse/sair_asr_api.h"
 #include "reverse/applib_api.h"
@@ -76,48 +77,20 @@ int get_config(const char *key, char *value, int value_size)
     {
         if (strcmp(key, "MAIN_WAKE_WORD") == 0)
         {
-            FILE *wfp = fopen("/var/upgrade/.wake_word", "r");
-            if (wfp)
+            if (ini_cfg_get_wake_word(value, (size_t)value_size))
             {
-                char line[128] = {0};
-                if (fgets(line, sizeof(line), wfp))
-                {
-                    size_t l = strlen(line);
-                    while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r' || line[l - 1] == ' '))
-                        line[--l] = '\0';
-                    if (l > 0)
-                    {
-                        snprintf(value, (size_t)value_size, "%s", line);
-                        fclose(wfp);
-                        PLOG_I("WAKEUP", "get_config(MAIN_WAKE_WORD) 覆盖为 '%s'", value);
-                        return 0;
-                    }
-                }
-                fclose(wfp);
+                PLOG_I("WAKEUP", "get_config(MAIN_WAKE_WORD) <- ini: '%s'", value);
+                return 0;
             }
         }
         else if (strcmp(key, "MAIN_WAKE_THRESH") == 0)
         {
-            FILE *tfp = fopen("/var/upgrade/.wake_thresh", "r");
-            if (tfp)
+            if (ini_cfg_get_wake_thresh(value, (size_t)value_size))
             {
-                char tline[32] = {0};
-                if (fgets(tline, sizeof(tline), tfp))
-                {
-                    size_t tl = strlen(tline);
-                    while (tl > 0 && (tline[tl - 1] == '\n' || tline[tl - 1] == '\r' || tline[tl - 1] == ' '))
-                        tline[--tl] = '\0';
-                    if (tl > 0)
-                    {
-                        snprintf(value, (size_t)value_size, "%s", tline);
-                        fclose(tfp);
-                        PLOG_I("WAKEUP", "get_config(MAIN_WAKE_THRESH) 覆盖为 '%s'", value);
-                        return 0;
-                    }
-                }
-                fclose(tfp);
+                PLOG_I("WAKEUP", "get_config(MAIN_WAKE_THRESH) <- ini: '%s'", value);
+                return 0;
             }
-            if (access("/var/upgrade/.wake_word", R_OK) == 0)
+            if (ini_cfg_get_wake_word(NULL, 0))
             {
                 snprintf(value, (size_t)value_size, "0.20");
                 return 0;
@@ -219,27 +192,12 @@ static int load_config(void)
     get_config("CUSTOM_WAKE_WORD", g_custom_wake_word, sizeof(g_custom_wake_word));
     get_config("CUSTOM_WAKE_THRESH", g_custom_wake_thresh, sizeof(g_custom_wake_thresh));
 
-    /* 支持 /var/upgrade/.wake_word 直接覆盖主唤醒词(走 major=1 主通道) */
+    /* 若 ini 配置了自定义唤醒词，直接覆盖主唤醒词 */
+    if (ini_cfg_get_wake_word(g_main_wake_word, sizeof(g_main_wake_word)))
     {
-        FILE *wfp = fopen("/var/upgrade/.wake_word", "r");
-        if (wfp)
-        {
-            char line[64] = {0};
-            if (fgets(line, sizeof(line), wfp))
-            {
-                size_t l = strlen(line);
-                while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r' || line[l - 1] == ' '))
-                    line[--l] = '\0';
-                if (l > 0)
-                {
-                    strncpy(g_main_wake_word, line, sizeof(g_main_wake_word) - 1);
-                    g_main_wake_word[sizeof(g_main_wake_word) - 1] = '\0';
-                    strncpy(g_main_wake_thresh, "0.20", sizeof(g_main_wake_thresh) - 1);
-                    g_custom_wake_word[0] = '\0';
-                }
-            }
-            fclose(wfp);
-        }
+        if (!ini_cfg_get_wake_thresh(g_main_wake_thresh, sizeof(g_main_wake_thresh)))
+            strncpy(g_main_wake_thresh, "0.20", sizeof(g_main_wake_thresh) - 1);
+        g_custom_wake_word[0] = '\0';
     }
     get_config("LOCAL_COMMAND_WORD", g_local_command_word, sizeof(g_local_command_word));
     get_config("LOCAL_COMMAND_THRESH", g_local_command_thresh, sizeof(g_local_command_thresh));
@@ -413,7 +371,7 @@ static void wakeup_audio_callback(const int16_t *data, int len, void *user_data)
         static long long s_d_m0 = 0, s_d_m1 = 0, s_d_ref = 0, s_d_ffvp = 0;
         static int s_d_in_n = 0, s_d_out_n = 0;
         if ((s_diag_tick++ % 50) == 0)
-            s_diag_on = (access("/var/upgrade/.rec_dump", F_OK) == 0);
+            s_diag_on = ini_cfg_get_rec_dump();
 
         static int s_ref_ema = 0;
         if (frames > 0)
@@ -454,15 +412,7 @@ static void wakeup_audio_callback(const int16_t *data, int len, void *user_data)
             static unsigned long s_duck_log_tick = 0;
             if ((s_diag_tick % 50) == 1)
             {
-                int g = 200;
-                FILE *dfp = fopen("/var/upgrade/.music_duck_gate", "r");
-                if (dfp)
-                {
-                    int v = 0;
-                    if (fscanf(dfp, "%d", &v) == 1 && v >= 0) g = v;
-                    fclose(dfp);
-                }
-                s_duck_gate = g;
+                s_duck_gate = ini_cfg_get_music_duck_gate();
             }
             int rbytes;
             while ((rbytes = mod->f_asr_ffvp_read(mod->asr_handle, s_ffvp_buf, sizeof(s_ffvp_buf))) > 0) {

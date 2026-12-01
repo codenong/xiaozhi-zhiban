@@ -122,6 +122,8 @@ echo "[19e] Compiling music_player.o"
 $CC $COMMON_CFLAGS -c "$PROJECT_DIR/src/music_player.c" -o "$BUILD_DIR/music_player.o"
 echo "[19f] Compiling reminder.o"
 $CC $COMMON_CFLAGS -c "$PROJECT_DIR/src/reminder.c" -o "$BUILD_DIR/reminder.o"
+echo "[19g] Compiling ini_config.o"
+$CC $COMMON_CFLAGS -c "$PROJECT_DIR/src/ini_config.c" -o "$BUILD_DIR/ini_config.o"
 
 echo "Linking sair"
 $CC --sysroot=$SYSROOT \
@@ -154,6 +156,7 @@ $CC --sysroot=$SYSROOT \
     $BUILD_DIR/display_ctrl.o \
     $BUILD_DIR/music_player.o \
     $BUILD_DIR/reminder.o \
+    $BUILD_DIR/ini_config.o \
     -L$STUB_DIR \
     -L$LIB_DIR \
     -L$SYSROOT/usr/lib \

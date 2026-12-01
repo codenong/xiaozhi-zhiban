@@ -8,6 +8,7 @@
 
 #include "opus.h"
 #include "audioproc.h"
+#include "ini_config.h"
 
 /* ---- 上行链诊断 dump (Q5/Q7 联调专用, 定位后移除):
  * 触摸 /var/upgrade/.rec_dump 存在即启用; 会话(sending)期间把
@@ -80,21 +81,7 @@ static void do_encode_send(audio_recorder_module_t *rec)
     /* 环境底噪自适应 AGC (Q8定点: 256=1.0x, 640=2.5x) + 峰值防削波 */
     static int s_noise_floor = 40;
     static int s_gain_q8 = 640;
-    static int s_max_gain_q8 = 896; /* 默认 3.50x，可由 /var/upgrade/.agc_max_gain 热覆盖 */
-    static int s_agc_cfg_tick = 0;
-    if ((s_agc_cfg_tick++ % 100) == 0)
-    {
-        int mq8 = 896;
-        FILE *afp = fopen("/var/upgrade/.agc_max_gain", "r");
-        if (afp)
-        {
-            double g = 0.0;
-            if (fscanf(afp, "%lf", &g) == 1 && g >= 1.0 && g <= 6.0)
-                mq8 = (int)(g * 256.0 + 0.5);
-            fclose(afp);
-        }
-        s_max_gain_q8 = mq8;
-    }
+    int s_max_gain_q8 = ini_cfg_get_agc_max_gain_q8();
     int apply_q8 = 256;
     if (rec->frame_count > 0)
     {
@@ -210,7 +197,7 @@ static void on_audio_data(const int16_t *data, int len, void *user_data)
     /* dump 开关检测 (每批一次, 不逐样本) */
     if (rec->sending)
     {
-        if (!s_dump_fp && access(REC_DUMP_FLAG, F_OK) == 0)
+        if (!s_dump_fp && ini_cfg_get_rec_dump() != 0)
         {
             s_dump_fp = fopen(REC_DUMP_PATH, "wb");
             s_dump_bytes = 0;
