@@ -79,7 +79,22 @@ static void do_encode_send(audio_recorder_module_t *rec)
 
     /* 环境底噪自适应 AGC (Q8定点: 256=1.0x, 640=2.5x) + 峰值防削波 */
     static int s_noise_floor = 40;
-    static int s_gain_q8 = 512;
+    static int s_gain_q8 = 640;
+    static int s_max_gain_q8 = 896; /* 默认 3.50x，可由 /var/upgrade/.agc_max_gain 热覆盖 */
+    static int s_agc_cfg_tick = 0;
+    if ((s_agc_cfg_tick++ % 100) == 0)
+    {
+        int mq8 = 896;
+        FILE *afp = fopen("/var/upgrade/.agc_max_gain", "r");
+        if (afp)
+        {
+            double g = 0.0;
+            if (fscanf(afp, "%lf", &g) == 1 && g >= 1.0 && g <= 6.0)
+                mq8 = (int)(g * 256.0 + 0.5);
+            fclose(afp);
+        }
+        s_max_gain_q8 = mq8;
+    }
     int apply_q8 = 256;
     if (rec->frame_count > 0)
     {
@@ -104,12 +119,12 @@ static void do_encode_send(audio_recorder_module_t *rec)
             if (s_noise_floor > 500) s_noise_floor = 500;
 
             int target_q8;
-            if (s_noise_floor <= 50)
-                target_q8 = 640;       /* 安静环境: 2.5x */
+            if (s_noise_floor <= 25)
+                target_q8 = s_max_gain_q8;
             else if (s_noise_floor >= 140)
-                target_q8 = 256;       /* 吵闹环境: 1.0x */
+                target_q8 = 256;
             else
-                target_q8 = 640 - (s_noise_floor - 50) * (640 - 256) / (140 - 50);
+                target_q8 = s_max_gain_q8 - (s_noise_floor - 25) * (s_max_gain_q8 - 256) / (140 - 25);
 
             s_gain_q8 = (s_gain_q8 * 7 + target_q8) / 8;
             apply_q8 = s_gain_q8;
