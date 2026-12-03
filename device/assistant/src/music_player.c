@@ -67,10 +67,20 @@ typedef struct {
 
     char url[MP_URL_MAX];
     char title[MP_TITLE_MAX];
+    char upload_url[MP_URL_MAX];
+    char mime_type[64];
+    uint64_t min_upload_bytes;
     uint64_t resume_bytes;
     uint64_t played_ms;
     int sample_rate;
 } mp_ctx_t;
+
+typedef struct {
+    char upload_url[MP_URL_MAX];
+    char file_path[256];
+    char content_type[64];
+    uint64_t file_size;
+} mp_upload_task_t;
 
 static mp_ctx_t g_mp;
 
@@ -605,6 +615,143 @@ static uint64_t mp_now_ms(void)
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
 }
 
+/* ---- 后台音频缓存上传 ---- */
+
+static void mp_get_cache_dir(char *dir, size_t sz)
+{
+    if (access("/mnt/udisk", W_OK) == 0)
+        snprintf(dir, sz, "/mnt/udisk");
+    else
+        snprintf(dir, sz, "/var/upgrade");
+}
+
+static void mp_detect_content_type(const char *mime_type, const char *url, char *out, size_t out_sz)
+{
+    if (mime_type && mime_type[0]) {
+        if (strcasestr(mime_type, "mp4") || strcasestr(mime_type, "m4a")) {
+            snprintf(out, out_sz, "audio/mp4");
+            return;
+        }
+        if (strcasestr(mime_type, "mpeg") || strcasestr(mime_type, "mp3")) {
+            snprintf(out, out_sz, "audio/mpeg");
+            return;
+        }
+    }
+    if (url && url[0]) {
+        const char *q = strchr(url, '?');
+        size_t len = q ? (size_t)(q - url) : strlen(url);
+        if (len >= 4 && strncasecmp(url + len - 4, ".m4a", 4) == 0) {
+            snprintf(out, out_sz, "audio/mp4");
+            return;
+        }
+    }
+    snprintf(out, out_sz, "audio/mpeg");
+}
+
+static int mp_do_upload_once(const mp_upload_task_t *task, int *http_status)
+{
+    *http_status = 0;
+    bool use_ssl = false;
+    char host[MP_HOST_MAX];
+    int port = 80;
+    char path[MP_PATH_MAX];
+    if (mp_parse_url(task->upload_url, &use_ssl, host, sizeof(host), &port, path, sizeof(path)) != 0) {
+        PLOG_W("MUSIC-UP", "无效上传URL: %s", task->upload_url);
+        return -1;
+    }
+
+    FILE *fp = fopen(task->file_path, "rb");
+    if (!fp) {
+        PLOG_W("MUSIC-UP", "打开缓存文件失败: %s", task->file_path);
+        return -1;
+    }
+
+    mp_conn_t conn;
+    if (mp_conn_open(&conn, use_ssl, host, port) != 0) {
+        fclose(fp);
+        return -2; /* 网络错误，可重试 */
+    }
+
+    char hdr[2048];
+    int hlen = snprintf(hdr, sizeof(hdr),
+                        "POST %s HTTP/1.1\r\n"
+                        "Host: %s\r\n"
+                        "User-Agent: xiaozhi-zhiban/1.0\r\n"
+                        "Content-Type: %s\r\n"
+                        "Content-Length: %llu\r\n"
+                        "Connection: close\r\n\r\n",
+                        path, host, task->content_type, (unsigned long long)task->file_size);
+
+    int ret = -2;
+    if (hlen <= 0 || hlen >= (int)sizeof(hdr) || mp_conn_write(&conn, hdr, (size_t)hlen) < 0)
+        goto out;
+
+    uint8_t buf[4096];
+    size_t nr;
+    while ((nr = fread(buf, 1, sizeof(buf), fp)) > 0) {
+        if (mp_conn_write(&conn, buf, nr) < 0)
+            goto out;
+    }
+
+    char resp[512];
+    int rpos = 0;
+    int timeout_cnt = 0;
+    while (rpos < (int)sizeof(resp) - 1) {
+        int r = mp_conn_read(&conn, (uint8_t *)resp + rpos, sizeof(resp) - 1 - rpos);
+        if (r == -2) {
+            if (++timeout_cnt >= 25) break;
+            continue;
+        }
+        if (r <= 0) break;
+        rpos += r;
+        resp[rpos] = '\0';
+        if (strstr(resp, "\r\n") != NULL)
+            break;
+    }
+    resp[rpos] = '\0';
+
+    int code = 0;
+    if (sscanf(resp, "HTTP/%*d.%*d %d", &code) == 1) {
+        *http_status = code;
+        ret = 0;
+    }
+
+out:
+    mp_conn_close(&conn);
+    fclose(fp);
+    return ret;
+}
+
+static void *mp_upload_thread(void *arg)
+{
+    mp_upload_task_t *task = (mp_upload_task_t *)arg;
+    if (!task)
+        return NULL;
+
+    PLOG_I("MUSIC-UP", "开始后台上传: size=%llu type=%s url=%s",
+           (unsigned long long)task->file_size, task->content_type, task->upload_url);
+
+    for (int attempt = 0; attempt < 2; attempt++) {
+        int status = 0;
+        int r = mp_do_upload_once(task, &status);
+        if (r == 0 && (status == 200 || status == 201 || status == 409)) {
+            PLOG_I("MUSIC-UP", "上传完成(HTTP %d): %s", status, task->file_path);
+            break;
+        }
+        if (r == 0 && (status == 400 || status == 413)) {
+            PLOG_W("MUSIC-UP", "服务端拒绝(HTTP %d), 放弃上传", status);
+            break;
+        }
+        PLOG_W("MUSIC-UP", "上传异常(attempt=%d/2, r=%d, status=%d)", attempt + 1, r, status);
+        if (attempt == 0)
+            sleep(1);
+    }
+
+    unlink(task->file_path);
+    free(task);
+    return NULL;
+}
+
 /* ---- 播放线程 ---- */
 
 static void *mp_play_thread(void *arg)
@@ -612,12 +759,41 @@ static void *mp_play_thread(void *arg)
     (void)arg;
 
     char url[MP_URL_MAX];
+    char upload_url[MP_URL_MAX];
+    char mime_type[64];
+    uint64_t min_upload_bytes = 409600;
     uint64_t start_offset = 0;
     pthread_mutex_lock(&g_mp.lock);
     snprintf(url, sizeof(url), "%s", g_mp.url);
+    snprintf(upload_url, sizeof(upload_url), "%s", g_mp.upload_url);
+    snprintf(mime_type, sizeof(mime_type), "%s", g_mp.mime_type);
+    min_upload_bytes = g_mp.min_upload_bytes > 0 ? g_mp.min_upload_bytes : 409600;
     start_offset = g_mp.resume_bytes;
     pthread_mutex_unlock(&g_mp.lock);
 
+    char cache_dir[64];
+    char cache_path[256] = {0};
+    FILE *cache_fp = NULL;
+    uint64_t cache_written = start_offset;
+    bool cache_err = false;
+    if (upload_url[0]) {
+        mp_get_cache_dir(cache_dir, sizeof(cache_dir));
+        snprintf(cache_path, sizeof(cache_path), "%s/.mp_cache.tmp", cache_dir);
+        if (start_offset == 0) {
+            cache_fp = fopen(cache_path, "wb");
+        } else {
+            cache_fp = fopen(cache_path, "r+b");
+            if (cache_fp && fseek(cache_fp, (long)start_offset, SEEK_SET) != 0) {
+                fclose(cache_fp);
+                cache_fp = NULL;
+            }
+        }
+        if (!cache_fp) {
+            PLOG_W("MUSIC-UP", "无法打开缓存文件 %s, 本次跳过回传", cache_path);
+        }
+    }
+
+    bool eof = false;
     mp_http_stream_t *st = (mp_http_stream_t *)calloc(1, sizeof(mp_http_stream_t));
     mp3dec_t *mp3d = (mp3dec_t *)malloc(sizeof(mp3dec_t));
     uint8_t *in_buf = (uint8_t *)malloc(MP_IN_BUF_SIZE);
@@ -647,7 +823,6 @@ static void *mp_play_thread(void *arg)
     }
 
     size_t in_bytes = 0;
-    bool eof = false;
     bool id3_checked = (start_offset > 0);
     uint64_t id3_skip_rem = 0;
 
@@ -660,6 +835,12 @@ static void *mp_play_thread(void *arg)
         if (in_bytes < MP_IN_BUF_SIZE / 2 && !eof) {
             int n = mp_stream_read(st, in_buf + in_bytes, MP_IN_BUF_SIZE - in_bytes);
             if (n > 0) {
+                if (cache_fp && !cache_err) {
+                    if (fwrite(in_buf + in_bytes, 1, (size_t)n, cache_fp) != (size_t)n)
+                        cache_err = true;
+                    else
+                        cache_written += (uint64_t)n;
+                }
                 in_bytes += (size_t)n;
                 stream_retries = 0;
             } else {
@@ -833,6 +1014,56 @@ static void *mp_play_thread(void *arg)
     }
 
 cleanup:
+    if (cache_fp) {
+        fclose(cache_fp);
+        cache_fp = NULL;
+    }
+
+    pthread_mutex_lock(&g_mp.lock);
+    bool aborted_or_paused = (g_mp.stop_req || g_mp.pause_req);
+    pthread_mutex_unlock(&g_mp.lock);
+
+    if (upload_url[0] && cache_path[0]) {
+        bool stream_ok = (st && eof && !aborted_or_paused && !cache_err &&
+                          (st->content_length <= 0 || st->body_read >= st->content_length));
+        if (stream_ok && cache_written > min_upload_bytes) {
+            static unsigned int s_up_seq = 0;
+            char up_path[256];
+            snprintf(up_path, sizeof(up_path), "%s/.mp_up_%u.tmp", cache_dir, ++s_up_seq);
+            unlink(up_path);
+            if (rename(cache_path, up_path) == 0) {
+                mp_upload_task_t *task = (mp_upload_task_t *)calloc(1, sizeof(mp_upload_task_t));
+                if (task) {
+                    snprintf(task->upload_url, sizeof(task->upload_url), "%s", upload_url);
+                    snprintf(task->file_path, sizeof(task->file_path), "%s", up_path);
+                    mp_detect_content_type(mime_type, url, task->content_type, sizeof(task->content_type));
+                    task->file_size = cache_written;
+
+                    pthread_t utid;
+                    pthread_attr_t uattr;
+                    pthread_attr_init(&uattr);
+                    pthread_attr_setstacksize(&uattr, 64 * 1024);
+                    pthread_attr_setdetachstate(&uattr, PTHREAD_CREATE_DETACHED);
+                    if (pthread_create(&utid, &uattr, mp_upload_thread, task) != 0) {
+                        free(task);
+                        unlink(up_path);
+                    }
+                    pthread_attr_destroy(&uattr);
+                } else {
+                    unlink(up_path);
+                }
+            } else {
+                unlink(cache_path);
+            }
+        } else if (!g_mp.pause_req) {
+            if (stream_ok) {
+                PLOG_I("MUSIC-UP", "音频过小(%llu <= %llu), 跳过上传",
+                       (unsigned long long)cache_written, (unsigned long long)min_upload_bytes);
+            }
+            unlink(cache_path);
+        }
+    }
+
     if (st) {
         mp_conn_close(&st->conn);
         free(st);
@@ -934,7 +1165,9 @@ void music_player_destroy(void)
     g_mp.initialized = false;
 }
 
-int music_player_play_url(const char *url, const char *title, bool defer_start)
+int music_player_play_url_ex(const char *url, const char *title, bool defer_start,
+                             const char *upload_url, uint64_t min_upload_bytes,
+                             const char *mime_type)
 {
     if (!g_mp.initialized || !url || !url[0])
         return -1;
@@ -944,14 +1177,29 @@ int music_player_play_url(const char *url, const char *title, bool defer_start)
     pthread_mutex_lock(&g_mp.lock);
     snprintf(g_mp.url, sizeof(g_mp.url), "%s", url);
     snprintf(g_mp.title, sizeof(g_mp.title), "%s", (title && title[0]) ? title : "未知歌曲");
+    if (upload_url && upload_url[0])
+        snprintf(g_mp.upload_url, sizeof(g_mp.upload_url), "%s", upload_url);
+    else
+        g_mp.upload_url[0] = '\0';
+    if (mime_type && mime_type[0])
+        snprintf(g_mp.mime_type, sizeof(g_mp.mime_type), "%s", mime_type);
+    else
+        g_mp.mime_type[0] = '\0';
+    g_mp.min_upload_bytes = (min_upload_bytes > 0) ? min_upload_bytes : 409600;
     g_mp.resume_bytes = 0;
     g_mp.played_ms = 0;
     g_mp.defer_start = defer_start;
     g_mp.state = defer_start ? MUSIC_STATE_DEFERRED : MUSIC_STATE_BUFFERING;
     pthread_mutex_unlock(&g_mp.lock);
 
-    PLOG_I("MUSIC", "准备播放: title=%s, defer=%d", g_mp.title, defer_start ? 1 : 0);
+    PLOG_I("MUSIC", "准备播放: title=%s, defer=%d, upload=%d",
+           g_mp.title, defer_start ? 1 : 0, (upload_url && upload_url[0]) ? 1 : 0);
     return start_play_thread();
+}
+
+int music_player_play_url(const char *url, const char *title, bool defer_start)
+{
+    return music_player_play_url_ex(url, title, defer_start, NULL, 0, NULL);
 }
 
 int music_player_pause(void)

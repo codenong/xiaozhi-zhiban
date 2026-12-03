@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 typedef enum {
     MUSIC_STATE_STOPPED = 0,
@@ -16,6 +17,9 @@ int music_player_init(void);
 void music_player_destroy(void);
 
 int music_player_play_url(const char *url, const char *title, bool defer_start);
+int music_player_play_url_ex(const char *url, const char *title, bool defer_start,
+                             const char *upload_url, uint64_t min_upload_bytes,
+                             const char *mime_type);
 int music_player_pause(void);
 int music_player_resume(bool defer_start);
 int music_player_stop(void);

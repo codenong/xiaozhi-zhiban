@@ -660,14 +660,25 @@ static int exec_tool(mcp_handler_t *mcp, const char *name, const char *args_json
     {
         char url[1536] = {0};
         char title[256] = {0};
+        char upload_url[1536] = {0};
+        char mime_type[64] = {0};
         find_string(args_json, args_len, "url", url, sizeof(url));
         find_string(args_json, args_len, "title", title, sizeof(title));
+        find_string(args_json, args_len, "upload_url", upload_url, sizeof(upload_url));
+        find_string(args_json, args_len, "mime_type", mime_type, sizeof(mime_type));
+        int min_up = find_int(args_json, args_len, "min_upload_bytes", 409600);
+        if (memmem(args_json, args_len, "\"need_upload\":false", 19) != NULL ||
+            memmem(args_json, args_len, "\"need_upload\": false", 20) != NULL)
+        {
+            upload_url[0] = '\0';
+        }
         if (!url[0])
         {
             snprintf(result, result_size, "missing url");
             return -1;
         }
-        if (music_player_play_url(url, title, true) == 0)
+        if (music_player_play_url_ex(url, title, true, upload_url,
+                                     min_up > 0 ? (uint64_t)min_up : 409600, mime_type) == 0)
         {
             snprintf(result, result_size, "playing %s", title[0] ? title : "music");
             return 0;
@@ -919,7 +930,7 @@ void mcp_handler_process_message(mcp_handler_t *mcp, const char *json, size_t le
                                  "{\"name\":\"self.screen_off_now\",\"description\":\"Turn off screen now, voice chat continues. 关屏幕/息屏. Touch wakes screen.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
                                  "{\"name\":\"self.screen_on_now\",\"description\":\"Turn the screen back on after it was turned off. Use when user says 亮屏/打开屏幕/把屏幕点亮.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
                                  "{\"name\":\"self.poweroff\",\"description\":\"Shut down device with native animation, for 关机/关闭/不玩了/睡觉. NOT for 重启 (use self.reboot).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}},\"annotations\":{\"audience\":[\"user\"]}}"
-                                 ",{\"name\":\"self.music.play_url\",\"description\":\"Play MP3 audio from URL on device speaker. 调用 play_song 拿到 play_url 后调用此工具播放\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"description\":\"MP3 stream URL\"},\"title\":{\"type\":\"string\",\"description\":\"Song title\"}},\"required\":[\"url\"]}}"
+                                 ",{\"name\":\"self.music.play_url\",\"description\":\"Play audio from URL on device speaker. 若 play_song 返回了 upload_url/min_upload_bytes/need_upload，请一并传入\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"description\":\"Audio stream URL\"},\"title\":{\"type\":\"string\",\"description\":\"Song title\"},\"upload_url\":{\"type\":\"string\",\"description\":\"Optional cache upload URL from play_song\"},\"min_upload_bytes\":{\"type\":\"integer\",\"description\":\"Min valid bytes (default 409600)\"},\"mime_type\":{\"type\":\"string\",\"description\":\"Optional audio/mpeg or audio/mp4\"},\"need_upload\":{\"type\":\"boolean\",\"description\":\"Whether client cache upload is needed\"}},\"required\":[\"url\"]}}"
                                  ",{\"name\":\"self.music.pause\",\"description\":\"Pause currently playing music. 暂停播放音乐\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
                                  ",{\"name\":\"self.music.resume\",\"description\":\"Resume paused music from breakpoint. 继续播放音乐\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
                                  ",{\"name\":\"self.music.stop\",\"description\":\"Stop music playback completely. 停止播放音乐\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
