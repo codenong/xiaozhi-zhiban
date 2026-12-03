@@ -19,6 +19,7 @@
 #define MINIMP3_NO_SIMD
 #define MINIMP3_IMPLEMENTATION
 #include "minimp3.h"
+#include "neaacdec.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -52,6 +53,35 @@ typedef struct {
 } mp_conn_t;
 
 typedef struct {
+    uint32_t first_chunk;
+    uint32_t samples_per_chunk;
+} m4a_stsc_t;
+
+typedef struct {
+    uint8_t asc[32];
+    int asc_len;
+    uint32_t uniform_sample_size;
+    uint32_t sample_count;
+    uint32_t *sample_sizes;
+    uint32_t chunk_count;
+    uint64_t *chunk_offsets;
+    uint32_t stsc_count;
+    m4a_stsc_t *stsc;
+    /* 顺序读取游标 */
+    uint32_t cur_sample;
+    uint32_t cur_chunk;
+    uint32_t cur_chunk_start_sample;
+    uint32_t cur_stsc_idx;
+    uint64_t cur_chunk_offset;
+} m4a_track_t;
+
+typedef enum {
+    MP_FMT_UNKNOWN = 0,
+    MP_FMT_MP3,
+    MP_FMT_M4A
+} mp_format_t;
+
+typedef struct {
     pthread_mutex_t lock;
     pthread_t thread;
     bool thread_running;
@@ -70,6 +100,9 @@ typedef struct {
     char upload_url[MP_URL_MAX];
     char mime_type[64];
     uint64_t min_upload_bytes;
+    mp_format_t format;
+    m4a_track_t *m4a_resume_trk;
+    uint32_t m4a_resume_sample;
     uint64_t resume_bytes;
     uint64_t played_ms;
     int sample_rate;
@@ -756,6 +789,460 @@ static void *mp_upload_thread(void *arg)
     return NULL;
 }
 
+/* ---- MP4/M4A 解析与统一 PCM 输出 ---- */
+
+static uint32_t rd_be32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static uint64_t rd_be64(const uint8_t *p)
+{
+    return ((uint64_t)rd_be32(p) << 32) | (uint64_t)rd_be32(p + 4);
+}
+
+static void m4a_track_free(m4a_track_t *t)
+{
+    if (!t) return;
+    free(t->sample_sizes);
+    free(t->chunk_offsets);
+    free(t->stsc);
+    free(t);
+}
+
+static uint32_t m4a_read_descr_len(const uint8_t *p, size_t max_len, size_t *consumed)
+{
+    uint32_t len = 0;
+    size_t i = 0;
+    while (i < 4 && i < max_len) {
+        uint8_t b = p[i++];
+        len = (len << 7) | (b & 0x7F);
+        if ((b & 0x80) == 0) break;
+    }
+    *consumed = i;
+    return len;
+}
+
+static void m4a_parse_esds(const uint8_t *buf, size_t len, m4a_track_t *trk)
+{
+    if (len < 4) return;
+    size_t pos = 4; /* version + flags */
+    while (pos + 2 <= len) {
+        uint8_t tag = buf[pos++];
+        size_t c = 0;
+        uint32_t dlen = m4a_read_descr_len(buf + pos, len - pos, &c);
+        pos += c;
+        if (pos + dlen > len) break;
+
+        if (tag == 0x03) {
+            if (dlen < 3) break;
+            size_t skip = 3;
+            uint8_t flags = buf[pos + 2];
+            if (flags & 0x80) skip += 2;
+            if ((flags & 0x40) && pos + skip < len) skip += 1 + buf[pos + skip];
+            if (flags & 0x20) skip += 2;
+            pos += skip;
+        } else if (tag == 0x04) {
+            if (dlen < 13) break;
+            pos += 13;
+        } else if (tag == 0x05) {
+            int copy_len = (dlen > sizeof(trk->asc)) ? (int)sizeof(trk->asc) : (int)dlen;
+            memcpy(trk->asc, buf + pos, (size_t)copy_len);
+            trk->asc_len = copy_len;
+            return;
+        } else {
+            pos += dlen;
+        }
+    }
+}
+
+static void m4a_parse_stsd(const uint8_t *buf, size_t len, m4a_track_t *trk)
+{
+    if (len < 8) return;
+    uint32_t entries = rd_be32(buf + 4);
+    size_t pos = 8;
+    for (uint32_t e = 0; e < entries && pos + 8 <= len; e++) {
+        uint32_t esize = rd_be32(buf + pos);
+        if (esize < 16 || pos + esize > len) break;
+        if (memcmp(buf + pos + 4, "mp4a", 4) == 0) {
+            size_t sub = pos + 36; /* AudioSampleEntry base (8 + 28) */
+            if (pos + 18 <= len) {
+                uint16_t ver = (uint16_t)((buf[pos + 16] << 8) | buf[pos + 17]);
+                if (ver == 1) sub += 16;
+                else if (ver == 2) sub += 36;
+            }
+            while (sub + 8 <= pos + esize) {
+                uint32_t bsz = rd_be32(buf + sub);
+                if (bsz < 8 || sub + bsz > pos + esize) break;
+                if (memcmp(buf + sub + 4, "esds", 4) == 0) {
+                    m4a_parse_esds(buf + sub + 8, bsz - 8, trk);
+                    return;
+                }
+                sub += bsz;
+            }
+        }
+        pos += esize;
+    }
+}
+
+static void m4a_parse_stbl(const uint8_t *buf, size_t len, m4a_track_t *trk)
+{
+    size_t pos = 0;
+    while (pos + 8 <= len) {
+        uint32_t bsz = rd_be32(buf + pos);
+        if (bsz < 8 || pos + bsz > len) break;
+        const uint8_t *p = buf + pos + 8;
+        size_t plen = bsz - 8;
+
+        if (memcmp(buf + pos + 4, "stsd", 4) == 0) {
+            m4a_parse_stsd(p, plen, trk);
+        } else if (memcmp(buf + pos + 4, "stsz", 4) == 0 && plen >= 12) {
+            trk->uniform_sample_size = rd_be32(p + 4);
+            trk->sample_count = rd_be32(p + 8);
+            if (trk->uniform_sample_size == 0 && trk->sample_count > 0 &&
+                trk->sample_count <= 200000 && plen >= 12 + (size_t)trk->sample_count * 4) {
+                trk->sample_sizes = (uint32_t *)malloc((size_t)trk->sample_count * sizeof(uint32_t));
+                if (trk->sample_sizes) {
+                    for (uint32_t i = 0; i < trk->sample_count; i++)
+                        trk->sample_sizes[i] = rd_be32(p + 12 + i * 4);
+                }
+            }
+        } else if (memcmp(buf + pos + 4, "stco", 4) == 0 && plen >= 8) {
+            uint32_t cnt = rd_be32(p + 4);
+            if (cnt > 0 && cnt <= 200000 && plen >= 8 + (size_t)cnt * 4) {
+                trk->chunk_offsets = (uint64_t *)malloc((size_t)cnt * sizeof(uint64_t));
+                if (trk->chunk_offsets) {
+                    trk->chunk_count = cnt;
+                    for (uint32_t i = 0; i < cnt; i++)
+                        trk->chunk_offsets[i] = (uint64_t)rd_be32(p + 8 + i * 4);
+                }
+            }
+        } else if (memcmp(buf + pos + 4, "co64", 4) == 0 && plen >= 8) {
+            uint32_t cnt = rd_be32(p + 4);
+            if (cnt > 0 && cnt <= 200000 && plen >= 8 + (size_t)cnt * 8) {
+                trk->chunk_offsets = (uint64_t *)malloc((size_t)cnt * sizeof(uint64_t));
+                if (trk->chunk_offsets) {
+                    trk->chunk_count = cnt;
+                    for (uint32_t i = 0; i < cnt; i++)
+                        trk->chunk_offsets[i] = rd_be64(p + 8 + i * 8);
+                }
+            }
+        } else if (memcmp(buf + pos + 4, "stsc", 4) == 0 && plen >= 8) {
+            uint32_t cnt = rd_be32(p + 4);
+            if (cnt > 0 && cnt <= 200000 && plen >= 8 + (size_t)cnt * 12) {
+                trk->stsc = (m4a_stsc_t *)malloc((size_t)cnt * sizeof(m4a_stsc_t));
+                if (trk->stsc) {
+                    trk->stsc_count = cnt;
+                    for (uint32_t i = 0; i < cnt; i++) {
+                        trk->stsc[i].first_chunk = rd_be32(p + 8 + i * 12);
+                        trk->stsc[i].samples_per_chunk = rd_be32(p + 8 + i * 12 + 4);
+                    }
+                }
+            }
+        }
+        pos += bsz;
+    }
+}
+
+static bool m4a_parse_trak(const uint8_t *buf, size_t len, m4a_track_t *trk)
+{
+    size_t pos = 0;
+    const uint8_t *mdia = NULL;
+    size_t mdia_len = 0;
+    while (pos + 8 <= len) {
+        uint32_t bsz = rd_be32(buf + pos);
+        if (bsz < 8 || pos + bsz > len) break;
+        if (memcmp(buf + pos + 4, "mdia", 4) == 0) {
+            mdia = buf + pos + 8;
+            mdia_len = bsz - 8;
+            break;
+        }
+        pos += bsz;
+    }
+    if (!mdia) return false;
+
+    bool is_sound = false;
+    const uint8_t *minf = NULL;
+    size_t minf_len = 0;
+    pos = 0;
+    while (pos + 8 <= mdia_len) {
+        uint32_t bsz = rd_be32(mdia + pos);
+        if (bsz < 8 || pos + bsz > mdia_len) break;
+        if (memcmp(mdia + pos + 4, "hdlr", 4) == 0 && bsz >= 20) {
+            if (memcmp(mdia + pos + 16, "soun", 4) == 0)
+                is_sound = true;
+        } else if (memcmp(mdia + pos + 4, "minf", 4) == 0) {
+            minf = mdia + pos + 8;
+            minf_len = bsz - 8;
+        }
+        pos += bsz;
+    }
+    if (!is_sound || !minf) return false;
+
+    pos = 0;
+    while (pos + 8 <= minf_len) {
+        uint32_t bsz = rd_be32(minf + pos);
+        if (bsz < 8 || pos + bsz > minf_len) break;
+        if (memcmp(minf + pos + 4, "stbl", 4) == 0) {
+            m4a_parse_stbl(minf + pos + 8, bsz - 8, trk);
+            return (trk->asc_len > 0 && trk->sample_count > 0 && trk->chunk_count > 0 && trk->stsc_count > 0);
+        }
+        pos += bsz;
+    }
+    return false;
+}
+
+static m4a_track_t *m4a_parse_moov(const uint8_t *moov_buf, size_t moov_len)
+{
+    size_t pos = 0;
+    while (pos + 8 <= moov_len) {
+        uint32_t bsz = rd_be32(moov_buf + pos);
+        if (bsz < 8 || pos + bsz > moov_len) break;
+        if (memcmp(moov_buf + pos + 4, "trak", 4) == 0) {
+            m4a_track_t *trk = (m4a_track_t *)calloc(1, sizeof(m4a_track_t));
+            if (!trk) return NULL;
+            if (m4a_parse_trak(moov_buf + pos + 8, bsz - 8, trk))
+                return trk;
+            m4a_track_free(trk);
+        }
+        pos += bsz;
+    }
+    return NULL;
+}
+
+static uint32_t m4a_sample_size(const m4a_track_t *trk, uint32_t idx)
+{
+    if (trk->uniform_sample_size > 0)
+        return trk->uniform_sample_size;
+    return (trk->sample_sizes && idx < trk->sample_count) ? trk->sample_sizes[idx] : 0;
+}
+
+static bool m4a_get_sample_loc(m4a_track_t *trk, uint32_t sample_idx, uint64_t *out_off, uint32_t *out_sz)
+{
+    if (sample_idx >= trk->sample_count || trk->chunk_count == 0 || trk->stsc_count == 0)
+        return false;
+
+    uint32_t ssz = m4a_sample_size(trk, sample_idx);
+    if (ssz == 0) return false;
+
+    if (sample_idx < trk->cur_sample || trk->cur_chunk == 0) {
+        trk->cur_sample = 0;
+        trk->cur_chunk = 1;
+        trk->cur_chunk_start_sample = 0;
+        trk->cur_stsc_idx = 0;
+        trk->cur_chunk_offset = trk->chunk_offsets[0];
+    }
+
+    while (trk->cur_sample < sample_idx) {
+        uint32_t spc = trk->stsc[trk->cur_stsc_idx].samples_per_chunk;
+        uint32_t idx_in_chunk = trk->cur_sample - trk->cur_chunk_start_sample;
+        if (idx_in_chunk + 1 < spc) {
+            trk->cur_chunk_offset += m4a_sample_size(trk, trk->cur_sample);
+            trk->cur_sample++;
+        } else {
+            trk->cur_chunk++;
+            if (trk->cur_chunk > trk->chunk_count) return false;
+            if (trk->cur_stsc_idx + 1 < trk->stsc_count &&
+                trk->cur_chunk >= trk->stsc[trk->cur_stsc_idx + 1].first_chunk) {
+                trk->cur_stsc_idx++;
+            }
+            trk->cur_chunk_start_sample = trk->cur_sample + 1;
+            trk->cur_sample++;
+            trk->cur_chunk_offset = trk->chunk_offsets[trk->cur_chunk - 1];
+        }
+    }
+
+    *out_off = trk->cur_chunk_offset;
+    *out_sz = ssz;
+    return true;
+}
+
+/* 统一读取固定字节数(优先消费预读缓冲 pre_buf，再从网络流读并同步写磁盘缓存) */
+static int mp_read_exact_cached(mp_http_stream_t *st, uint8_t *pre_buf, size_t *pre_pos, size_t pre_len,
+                                uint8_t *dst, size_t need, uint64_t *stream_pos,
+                                FILE *cache_fp, uint64_t *cache_written, bool *cache_err)
+{
+    size_t got = 0;
+    if (*pre_pos < pre_len) {
+        size_t avail = pre_len - *pre_pos;
+        if (avail > need) avail = need;
+        memcpy(dst, pre_buf + *pre_pos, avail);
+        *pre_pos += avail;
+        got += avail;
+        *stream_pos += avail;
+    }
+    while (got < need && !should_abort_now()) {
+        int n = mp_stream_read(st, dst + got, need - got);
+        if (n <= 0) return -1;
+        if (cache_fp && !(*cache_err)) {
+            if (fwrite(dst + got, 1, (size_t)n, cache_fp) != (size_t)n)
+                *cache_err = true;
+            else
+                *cache_written += (uint64_t)n;
+        }
+        got += (size_t)n;
+        *stream_pos += (uint64_t)n;
+    }
+    return (got == need) ? 0 : -1;
+}
+
+static int mp_skip_exact_cached(mp_http_stream_t *st, uint8_t *pre_buf, size_t *pre_pos, size_t pre_len,
+                                uint64_t skip_bytes, uint64_t *stream_pos,
+                                FILE *cache_fp, uint64_t *cache_written, bool *cache_err)
+{
+    uint8_t tmp[2048];
+    while (skip_bytes > 0 && !should_abort_now()) {
+        size_t chunk = skip_bytes > sizeof(tmp) ? sizeof(tmp) : (size_t)skip_bytes;
+        if (mp_read_exact_cached(st, pre_buf, pre_pos, pre_len, tmp, chunk,
+                                 stream_pos, cache_fp, cache_written, cache_err) != 0)
+            return -1;
+        skip_bytes -= chunk;
+    }
+    return skip_bytes == 0 ? 0 : -1;
+}
+
+static m4a_track_t *m4a_fetch_moov_at(const char *url, uint64_t offset)
+{
+    mp_http_stream_t *mst = (mp_http_stream_t *)calloc(1, sizeof(mp_http_stream_t));
+    if (!mst) return NULL;
+    m4a_track_t *trk = NULL;
+    if (mp_stream_open(mst, url, offset) == 0) {
+        if (offset > 0 && mst->status_code == 200) {
+            uint8_t skip[2048];
+            uint64_t rem = offset;
+            while (rem > 0 && !should_abort_now()) {
+                size_t w = rem > sizeof(skip) ? sizeof(skip) : (size_t)rem;
+                int sn = mp_stream_read(mst, skip, w);
+                if (sn <= 0) break;
+                rem -= (uint64_t)sn;
+            }
+        }
+        while (!should_abort_now()) {
+            uint8_t bh[8];
+            size_t dummy_pos = 0;
+            uint64_t sp = 0, cw = 0;
+            bool ce = false;
+            if (mp_read_exact_cached(mst, NULL, &dummy_pos, 0, bh, 8, &sp, NULL, &cw, &ce) != 0)
+                break;
+            uint64_t bsz = rd_be32(bh);
+            uint64_t hdr_sz = 8;
+            if (bsz == 1) {
+                uint8_t ext[8];
+                if (mp_read_exact_cached(mst, NULL, &dummy_pos, 0, ext, 8, &sp, NULL, &cw, &ce) != 0)
+                    break;
+                bsz = rd_be64(ext);
+                hdr_sz = 16;
+            }
+            if (bsz < hdr_sz) break;
+            uint64_t plen = bsz - hdr_sz;
+            if (memcmp(bh + 4, "moov", 4) == 0) {
+                if (plen > 0 && plen <= 4 * 1024 * 1024) {
+                    uint8_t *mbuf = (uint8_t *)malloc((size_t)plen);
+                    if (mbuf) {
+                        if (mp_read_exact_cached(mst, NULL, &dummy_pos, 0, mbuf, (size_t)plen, &sp, NULL, &cw, &ce) == 0)
+                            trk = m4a_parse_moov(mbuf, (size_t)plen);
+                        free(mbuf);
+                    }
+                }
+                break;
+            }
+            if (mp_skip_exact_cached(mst, NULL, &dummy_pos, 0, plen, &sp, NULL, &cw, &ce) != 0)
+                break;
+        }
+        mp_conn_close(&mst->conn);
+    }
+    free(mst);
+    return trk;
+}
+
+static int mp_output_pcm(void **track_ptr, int *track_hz_ptr, int hz, int channels,
+                         const int16_t *pcm_buf, int samples, int32_t *s32_buf,
+                         uint64_t cur_offset, uint32_t cur_sample)
+{
+    if (samples <= 0 || hz <= 0) return 0;
+
+    while (!should_abort_now()) {
+        bool deferred = false;
+        pthread_mutex_lock(&g_mp.lock);
+        deferred = g_mp.defer_start;
+        if (deferred && g_mp.state != MUSIC_STATE_DEFERRED)
+            g_mp.state = MUSIC_STATE_DEFERRED;
+        g_mp.sample_rate = hz;
+        pthread_mutex_unlock(&g_mp.lock);
+        if (!deferred) break;
+        usleep(40000);
+    }
+    if (should_abort_now()) return 0;
+
+    void *track = *track_ptr;
+    if (!track || *track_hz_ptr != hz) {
+        if (track) {
+            audio_track_flush(track);
+            audio_track_stop(track);
+            audio_track_delete(track);
+            track = NULL;
+        }
+        track = audio_track_create(NULL);
+        if (!track) {
+            PLOG_E("MUSIC", "audio_track_create 失败");
+            return -1;
+        }
+        if (audio_track_init(track, 1, hz, AUDIO_TRACK_TYPE_MUSIC) != 0 ||
+            audio_track_play(track) != 0) {
+            PLOG_E("MUSIC", "audio_track_init/play 失败: hz=%d", hz);
+            audio_track_delete(track);
+            *track_ptr = NULL;
+            return -1;
+        }
+        *track_ptr = track;
+        *track_hz_ptr = hz;
+        PLOG_I("MUSIC", "音乐轨道已打开: hz=%d, src_ch=%d, offset=%llu",
+               hz, channels, (unsigned long long)cur_offset);
+    }
+
+    pthread_mutex_lock(&g_mp.lock);
+    if (!g_mp.stop_req && !g_mp.pause_req)
+        g_mp.state = MUSIC_STATE_PLAYING;
+    g_mp.resume_bytes = cur_offset;
+    g_mp.m4a_resume_sample = cur_sample;
+    g_mp.played_ms += (uint64_t)samples * 1000u / (uint64_t)hz;
+    pthread_mutex_unlock(&g_mp.lock);
+
+    int offset = 0;
+    while (offset < samples && !should_abort_now()) {
+        int chunk = samples - offset;
+        if (chunk > MP_S32_BUF_SAMPLES) chunk = MP_S32_BUF_SAMPLES;
+
+        bool duck = (g_mp.duck_until_ms > 0 && mp_now_ms() < g_mp.duck_until_ms);
+        if (channels == 2) {
+            for (int i = 0; i < chunk; i++) {
+                int idx = (offset + i) * 2;
+                int32_t v = ((int32_t)pcm_buf[idx] + (int32_t)pcm_buf[idx + 1]) / 2;
+                s32_buf[i] = duck ? (v >> 2) : v;
+            }
+        } else {
+            for (int i = 0; i < chunk; i++) {
+                int32_t v = (int32_t)pcm_buf[offset + i];
+                s32_buf[i] = duck ? (v >> 2) : v;
+            }
+        }
+
+        audio_track_write_params_t params;
+        memset(&params, 0, sizeof(params));
+        params.channel_data[0] = s32_buf;
+        params.num_channels = 1;
+        params.num_samples = chunk;
+        params.shift_bits = 0;
+
+        if (audio_track_write_data(track, &params) != 0) {
+            PLOG_W("MUSIC", "audio_track_write_data 失败");
+            return -1;
+        }
+        offset += chunk;
+    }
+    return 0;
+}
+
 /* ---- 播放线程 ---- */
 
 static void *mp_play_thread(void *arg)
@@ -767,12 +1254,20 @@ static void *mp_play_thread(void *arg)
     char mime_type[64];
     uint64_t min_upload_bytes = 409600;
     uint64_t start_offset = 0;
+    mp_format_t cur_fmt = MP_FMT_UNKNOWN;
+    m4a_track_t *m4a_trk = NULL;
+    uint32_t m4a_start_sample = 0;
+
     pthread_mutex_lock(&g_mp.lock);
     snprintf(url, sizeof(url), "%s", g_mp.url);
     snprintf(upload_url, sizeof(upload_url), "%s", g_mp.upload_url);
     snprintf(mime_type, sizeof(mime_type), "%s", g_mp.mime_type);
     min_upload_bytes = g_mp.min_upload_bytes > 0 ? g_mp.min_upload_bytes : 409600;
     start_offset = g_mp.resume_bytes;
+    cur_fmt = g_mp.format;
+    m4a_trk = g_mp.m4a_resume_trk;
+    g_mp.m4a_resume_trk = NULL;
+    m4a_start_sample = g_mp.m4a_resume_sample;
     pthread_mutex_unlock(&g_mp.lock);
 
     char cache_dir[64];
@@ -806,6 +1301,7 @@ static void *mp_play_thread(void *arg)
     uint8_t *in_buf = (uint8_t *)malloc(MP_IN_BUF_SIZE);
     int16_t *pcm_buf = (int16_t *)malloc(MINIMP3_MAX_SAMPLES_PER_FRAME * sizeof(int16_t));
     int32_t *s32_buf = (int32_t *)malloc(MP_S32_BUF_SAMPLES * sizeof(int32_t));
+    NeAACDecHandle aac_dec = NULL;
 
     if (!st || !mp3d || !in_buf || !pcm_buf || !s32_buf) {
         PLOG_E("MUSIC", "内存分配失败");
@@ -817,199 +1313,265 @@ static void *mp_play_thread(void *arg)
         goto cleanup;
     }
 
-    /* 若服务器不支持 Range(返回 200), 快进丢弃前 start_offset 字节 */
     if (start_offset > 0 && st->status_code == 200) {
         uint64_t to_skip = start_offset;
         while (to_skip > 0 && !should_abort_now()) {
             size_t want = to_skip > MP_IN_BUF_SIZE ? MP_IN_BUF_SIZE : (size_t)to_skip;
             int n = mp_stream_read(st, in_buf, want);
-            if (n <= 0)
-                break;
+            if (n <= 0) break;
             to_skip -= (uint64_t)n;
         }
     }
 
     size_t in_bytes = 0;
-    bool id3_checked = (start_offset > 0);
-    uint64_t id3_skip_rem = 0;
-
     void *track = NULL;
     int track_hz = 0;
-    uint64_t cur_offset = start_offset;
-    int stream_retries = 0;
 
-    while (!should_abort_now()) {
-        if (in_bytes < MP_IN_BUF_SIZE / 2 && !eof) {
-            int n = mp_stream_read(st, in_buf + in_bytes, MP_IN_BUF_SIZE - in_bytes);
-            if (n > 0) {
-                if (cache_fp && !cache_err) {
-                    if (fwrite(in_buf + in_bytes, 1, (size_t)n, cache_fp) != (size_t)n)
-                        cache_err = true;
-                    else
-                        cache_written += (uint64_t)n;
+    /* 预读头部探测格式（MP3 vs M4A） */
+    if (cur_fmt == MP_FMT_UNKNOWN) {
+        while (in_bytes < 16 && !should_abort_now()) {
+            int n = mp_stream_read(st, in_buf + in_bytes, 64);
+            if (n <= 0) {
+                if (n == 0) eof = true;
+                break;
+            }
+            if (cache_fp && !cache_err) {
+                if (fwrite(in_buf + in_bytes, 1, (size_t)n, cache_fp) != (size_t)n)
+                    cache_err = true;
+                else
+                    cache_written += (uint64_t)n;
+            }
+            in_bytes += (size_t)n;
+        }
+        if (in_bytes >= 8 && memcmp(in_buf + 4, "ftyp", 4) == 0) {
+            cur_fmt = MP_FMT_M4A;
+        } else if (strcasestr(mime_type, "mp4") || strcasestr(mime_type, "m4a")) {
+            cur_fmt = MP_FMT_M4A;
+        } else {
+            cur_fmt = MP_FMT_MP3;
+        }
+        pthread_mutex_lock(&g_mp.lock);
+        g_mp.format = cur_fmt;
+        pthread_mutex_unlock(&g_mp.lock);
+        PLOG_I("MUSIC", "音频格式识别: %s", cur_fmt == MP_FMT_M4A ? "M4A(AAC)" : "MP3");
+    }
+
+    if (cur_fmt == MP_FMT_M4A) {
+        size_t pre_pos = 0;
+        uint64_t stream_pos = start_offset;
+
+        if (!m4a_trk) {
+            /* 扫描顶层 MP4 box 查找 moov 与 mdat */
+            while (!should_abort_now()) {
+                uint8_t bh[8];
+                if (mp_read_exact_cached(st, in_buf, &pre_pos, in_bytes, bh, 8,
+                                         &stream_pos, cache_fp, &cache_written, &cache_err) != 0)
+                    break;
+                uint64_t bsz = rd_be32(bh);
+                uint64_t hdr_sz = 8;
+                if (bsz == 1) {
+                    uint8_t ext[8];
+                    if (mp_read_exact_cached(st, in_buf, &pre_pos, in_bytes, ext, 8,
+                                             &stream_pos, cache_fp, &cache_written, &cache_err) != 0)
+                        break;
+                    bsz = rd_be64(ext);
+                    hdr_sz = 16;
                 }
-                in_bytes += (size_t)n;
-                stream_retries = 0;
-            } else {
-                bool premature = (n < 0) || (st->content_length > 0 && st->body_read < st->content_length);
-                if (premature && !should_abort_now() && stream_retries < 3) {
-                    stream_retries++;
-                    uint64_t next_off = cur_offset + in_bytes;
-                    PLOG_W("MUSIC", "流中断(n=%d, read=%lld/%lld), Range重连(%d/3) offset=%llu",
-                           n, (long long)st->body_read, (long long)st->content_length,
-                           stream_retries, (unsigned long long)next_off);
-                    mp_conn_close(&st->conn);
-                    usleep(400000);
-                    if (mp_stream_open(st, url, next_off) == 0) {
-                        if (next_off > 0 && st->status_code == 200) {
-                            uint64_t to_skip = next_off;
-                            uint8_t skip_buf[2048];
-                            while (to_skip > 0 && !should_abort_now()) {
-                                size_t w = to_skip > sizeof(skip_buf) ? sizeof(skip_buf) : (size_t)to_skip;
-                                int sn = mp_stream_read(st, skip_buf, w);
-                                if (sn <= 0) break;
-                                to_skip -= (uint64_t)sn;
+                if (bsz > 0 && bsz < hdr_sz) break;
+                uint64_t plen = (bsz == 0) ? 0 : (bsz - hdr_sz);
+
+                if (memcmp(bh + 4, "moov", 4) == 0) {
+                    if (plen == 0 || plen > 4 * 1024 * 1024) {
+                        PLOG_E("MUSIC", "M4A moov 大小异常: %llu", (unsigned long long)plen);
+                        break;
+                    }
+                    uint8_t *mbuf = (uint8_t *)malloc((size_t)plen);
+                    if (!mbuf) break;
+                    if (mp_read_exact_cached(st, in_buf, &pre_pos, in_bytes, mbuf, (size_t)plen,
+                                             &stream_pos, cache_fp, &cache_written, &cache_err) == 0) {
+                        m4a_trk = m4a_parse_moov(mbuf, (size_t)plen);
+                    }
+                    free(mbuf);
+                    if (!m4a_trk) {
+                        PLOG_E("MUSIC", "M4A moov 解析失败");
+                        break;
+                    }
+                } else if (memcmp(bh + 4, "mdat", 4) == 0) {
+                    if (!m4a_trk && plen > 0) {
+                        PLOG_I("MUSIC", "M4A moov 位于文件尾部, Range 预取 offset=%llu",
+                               (unsigned long long)(stream_pos + plen));
+                        m4a_trk = m4a_fetch_moov_at(url, stream_pos + plen);
+                    }
+                    break;
+                } else {
+                    if (plen == 0) break;
+                    if (mp_skip_exact_cached(st, in_buf, &pre_pos, in_bytes, plen,
+                                             &stream_pos, cache_fp, &cache_written, &cache_err) != 0)
+                        break;
+                }
+            }
+        }
+
+        if (m4a_trk && !should_abort_now()) {
+            aac_dec = NeAACDecOpen();
+            if (aac_dec) {
+                NeAACDecConfigurationPtr conf = NeAACDecGetCurrentConfiguration(aac_dec);
+                conf->outputFormat = FAAD_FMT_16BIT;
+                NeAACDecSetConfiguration(aac_dec, conf);
+                unsigned long sr = 0;
+                unsigned char ch = 0;
+                if (NeAACDecInit2(aac_dec, m4a_trk->asc, (unsigned long)m4a_trk->asc_len, &sr, &ch) >= 0) {
+                    PLOG_I("MUSIC", "AAC 解码器就绪: sr=%lu ch=%u samples=%u",
+                           sr, (unsigned)ch, m4a_trk->sample_count);
+                    uint8_t *aac_frame = (uint8_t *)malloc(16384);
+                    size_t aac_cap = 16384;
+                    if (aac_frame) {
+                        uint32_t si = m4a_start_sample;
+                        while (si < m4a_trk->sample_count && !should_abort_now()) {
+                            uint64_t soff = 0;
+                            uint32_t ssz = 0;
+                            if (!m4a_get_sample_loc(m4a_trk, si, &soff, &ssz))
+                                break;
+                            if (ssz > aac_cap) {
+                                uint8_t *nb = (uint8_t *)realloc(aac_frame, ssz);
+                                if (!nb) break;
+                                aac_frame = nb;
+                                aac_cap = ssz;
+                            }
+                            if (stream_pos < soff) {
+                                if (mp_skip_exact_cached(st, in_buf, &pre_pos, in_bytes, soff - stream_pos,
+                                                         &stream_pos, cache_fp, &cache_written, &cache_err) != 0)
+                                    break;
+                            }
+                            if (mp_read_exact_cached(st, in_buf, &pre_pos, in_bytes, aac_frame, ssz,
+                                                     &stream_pos, cache_fp, &cache_written, &cache_err) != 0)
+                                break;
+
+                            NeAACDecFrameInfo fi;
+                            memset(&fi, 0, sizeof(fi));
+                            int16_t *dec_pcm = (int16_t *)NeAACDecDecode(aac_dec, &fi, aac_frame, ssz);
+                            if (fi.error == 0 && dec_pcm && fi.samples > 0 && fi.channels > 0) {
+                                int n_samples = (int)(fi.samples / fi.channels);
+                                if (mp_output_pcm(&track, &track_hz, (int)fi.samplerate, (int)fi.channels,
+                                                  dec_pcm, n_samples, s32_buf, soff + ssz, si + 1) != 0) {
+                                    break;
+                                }
+                            }
+                            si++;
+                        }
+                        free(aac_frame);
+                        if (si >= m4a_trk->sample_count && !should_abort_now()) {
+                            /* 排空尾部剩余字节(如后置 moov)以保证上传文件完整 */
+                            uint8_t tail_buf[2048];
+                            while (!should_abort_now()) {
+                                int rn = mp_stream_read(st, tail_buf, sizeof(tail_buf));
+                                if (rn == 0) {
+                                    eof = true;
+                                    break;
+                                }
+                                if (rn < 0) break;
+                                if (cache_fp && !cache_err) {
+                                    if (fwrite(tail_buf, 1, (size_t)rn, cache_fp) != (size_t)rn)
+                                        cache_err = true;
+                                    else
+                                        cache_written += (uint64_t)rn;
+                                }
                             }
                         }
-                        continue;
                     }
-                }
-                if (n == 0) {
-                    eof = true;
                 } else {
-                    break;
+                    PLOG_E("MUSIC", "NeAACDecInit2 失败");
                 }
             }
         }
+    } else {
+        /* MP3 解码分支 */
+        bool id3_checked = (start_offset > 0);
+        uint64_t id3_skip_rem = 0;
+        uint64_t cur_offset = start_offset;
+        int stream_retries = 0;
 
-        if (in_bytes == 0)
-            break;
-
-        /* 跳过文件头 ID3v2 标签 */
-        if (!id3_checked && in_bytes >= 10) {
-            id3_checked = true;
-            if (in_buf[0] == 'I' && in_buf[1] == 'D' && in_buf[2] == '3') {
-                uint32_t tag_sz = ((uint32_t)(in_buf[6] & 0x7F) << 21) |
-                                  ((uint32_t)(in_buf[7] & 0x7F) << 14) |
-                                  ((uint32_t)(in_buf[8] & 0x7F) << 7) |
-                                  ((uint32_t)(in_buf[9] & 0x7F));
-                id3_skip_rem = 10 + tag_sz;
-                PLOG_I("MUSIC", "跳过 ID3v2 标签: %llu 字节", (unsigned long long)id3_skip_rem);
-            }
-        }
-        if (id3_skip_rem > 0) {
-            size_t drop = (in_bytes < id3_skip_rem) ? in_bytes : (size_t)id3_skip_rem;
-            if (drop < in_bytes)
-                memmove(in_buf, in_buf + drop, in_bytes - drop);
-            in_bytes -= drop;
-            id3_skip_rem -= drop;
-            cur_offset += drop;
-            continue;
-        }
-
-        mp3dec_frame_info_t info;
-        memset(&info, 0, sizeof(info));
-        int samples = mp3dec_decode_frame(mp3d, in_buf, (int)in_bytes, pcm_buf, &info);
-
-        if (info.frame_bytes > 0) {
-            size_t consumed = (size_t)info.frame_bytes;
-            if (consumed < in_bytes)
-                memmove(in_buf, in_buf + consumed, in_bytes - consumed);
-            in_bytes -= consumed;
-            cur_offset += consumed;
-        } else if (eof) {
-            break;
-        } else {
-            /* 数据不足等待下一批 */
-            continue;
-        }
-
-        if (samples <= 0 || info.hz <= 0)
-            continue;
-
-        /* 等待 defer_start（等 AI 说完提示语回到 Idle） */
         while (!should_abort_now()) {
-            bool deferred = false;
-            pthread_mutex_lock(&g_mp.lock);
-            deferred = g_mp.defer_start;
-            if (deferred && g_mp.state != MUSIC_STATE_DEFERRED)
-                g_mp.state = MUSIC_STATE_DEFERRED;
-            g_mp.sample_rate = info.hz;
-            pthread_mutex_unlock(&g_mp.lock);
-
-            if (!deferred)
-                break;
-            usleep(40000);
-        }
-        if (should_abort_now())
-            break;
-
-        /* 打开或重建音频轨道（单声道输出，兼容 1X 单扬声器） */
-        if (!track || track_hz != info.hz) {
-            if (track) {
-                audio_track_flush(track);
-                audio_track_stop(track);
-                audio_track_delete(track);
-                track = NULL;
-            }
-            track = audio_track_create(NULL);
-            if (!track) {
-                PLOG_E("MUSIC", "audio_track_create 失败");
-                break;
-            }
-            if (audio_track_init(track, 1, info.hz, AUDIO_TRACK_TYPE_MUSIC) != 0 ||
-                audio_track_play(track) != 0) {
-                PLOG_E("MUSIC", "audio_track_init/play 失败: hz=%d", info.hz);
-                audio_track_delete(track);
-                track = NULL;
-                break;
-            }
-            track_hz = info.hz;
-            PLOG_I("MUSIC", "音乐轨道已打开: hz=%d, src_ch=%d, offset=%llu",
-                   info.hz, info.channels, (unsigned long long)cur_offset);
-        }
-
-        pthread_mutex_lock(&g_mp.lock);
-        if (!g_mp.stop_req && !g_mp.pause_req) {
-            g_mp.state = MUSIC_STATE_PLAYING;
-        }
-        g_mp.resume_bytes = cur_offset;
-        g_mp.played_ms += (uint64_t)samples * 1000u / (uint64_t)info.hz;
-        pthread_mutex_unlock(&g_mp.lock);
-
-        /* 立体声混音为单声道并写入 audio_track */
-        int offset = 0;
-        while (offset < samples && !should_abort_now()) {
-            int chunk = samples - offset;
-            if (chunk > MP_S32_BUF_SAMPLES)
-                chunk = MP_S32_BUF_SAMPLES;
-
-            bool duck = (g_mp.duck_until_ms > 0 && mp_now_ms() < g_mp.duck_until_ms);
-            if (info.channels == 2) {
-                for (int i = 0; i < chunk; i++) {
-                    int idx = (offset + i) * 2;
-                    int32_t v = ((int32_t)pcm_buf[idx] + (int32_t)pcm_buf[idx + 1]) / 2;
-                    s32_buf[i] = duck ? (v >> 2) : v;
+            if (in_bytes < MP_IN_BUF_SIZE / 2 && !eof) {
+                int n = mp_stream_read(st, in_buf + in_bytes, MP_IN_BUF_SIZE - in_bytes);
+                if (n > 0) {
+                    if (cache_fp && !cache_err) {
+                        if (fwrite(in_buf + in_bytes, 1, (size_t)n, cache_fp) != (size_t)n)
+                            cache_err = true;
+                        else
+                            cache_written += (uint64_t)n;
+                    }
+                    in_bytes += (size_t)n;
+                    stream_retries = 0;
+                } else {
+                    bool premature = (n < 0) || (st->content_length > 0 && st->body_read < st->content_length);
+                    if (premature && !should_abort_now() && stream_retries < 3) {
+                        stream_retries++;
+                        uint64_t next_off = cur_offset + in_bytes;
+                        PLOG_W("MUSIC", "流中断(n=%d, read=%lld/%lld), Range重连(%d/3) offset=%llu",
+                               n, (long long)st->body_read, (long long)st->content_length,
+                               stream_retries, (unsigned long long)next_off);
+                        mp_conn_close(&st->conn);
+                        usleep(400000);
+                        if (mp_stream_open(st, url, next_off) == 0) {
+                            if (next_off > 0 && st->status_code == 200) {
+                                uint64_t to_skip = next_off;
+                                uint8_t skip_buf[2048];
+                                while (to_skip > 0 && !should_abort_now()) {
+                                    size_t w = to_skip > sizeof(skip_buf) ? sizeof(skip_buf) : (size_t)to_skip;
+                                    int sn = mp_stream_read(st, skip_buf, w);
+                                    if (sn <= 0) break;
+                                    to_skip -= (uint64_t)sn;
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    if (n == 0) eof = true;
+                    else break;
                 }
+            }
+
+            if (in_bytes == 0) break;
+
+            if (!id3_checked && in_bytes >= 10) {
+                id3_checked = true;
+                if (in_buf[0] == 'I' && in_buf[1] == 'D' && in_buf[2] == '3') {
+                    uint32_t tag_sz = ((uint32_t)(in_buf[6] & 0x7F) << 21) |
+                                      ((uint32_t)(in_buf[7] & 0x7F) << 14) |
+                                      ((uint32_t)(in_buf[8] & 0x7F) << 7) |
+                                      ((uint32_t)(in_buf[9] & 0x7F));
+                    id3_skip_rem = 10 + tag_sz;
+                    PLOG_I("MUSIC", "跳过 ID3v2 标签: %llu 字节", (unsigned long long)id3_skip_rem);
+                }
+            }
+            if (id3_skip_rem > 0) {
+                size_t drop = (in_bytes < id3_skip_rem) ? in_bytes : (size_t)id3_skip_rem;
+                if (drop < in_bytes) memmove(in_buf, in_buf + drop, in_bytes - drop);
+                in_bytes -= drop;
+                id3_skip_rem -= drop;
+                cur_offset += drop;
+                continue;
+            }
+
+            mp3dec_frame_info_t info;
+            memset(&info, 0, sizeof(info));
+            int samples = mp3dec_decode_frame(mp3d, in_buf, (int)in_bytes, pcm_buf, &info);
+
+            if (info.frame_bytes > 0) {
+                size_t consumed = (size_t)info.frame_bytes;
+                if (consumed < in_bytes) memmove(in_buf, in_buf + consumed, in_bytes - consumed);
+                in_bytes -= consumed;
+                cur_offset += consumed;
+            } else if (eof) {
+                break;
             } else {
-                for (int i = 0; i < chunk; i++) {
-                    int32_t v = (int32_t)pcm_buf[offset + i];
-                    s32_buf[i] = duck ? (v >> 2) : v;
-                }
+                continue;
             }
 
-            audio_track_write_params_t params;
-            memset(&params, 0, sizeof(params));
-            params.channel_data[0] = s32_buf;
-            params.num_channels = 1;
-            params.num_samples = chunk;
-            params.shift_bits = 0;
-
-            if (audio_track_write_data(track, &params) != 0) {
-                PLOG_W("MUSIC", "audio_track_write_data 失败");
+            if (samples <= 0 || info.hz <= 0) continue;
+            if (mp_output_pcm(&track, &track_hz, info.hz, info.channels, pcm_buf, samples, s32_buf, cur_offset, 0) != 0)
                 break;
-            }
-            offset += chunk;
         }
     }
 
@@ -1021,6 +1583,10 @@ static void *mp_play_thread(void *arg)
     }
 
 cleanup:
+    if (aac_dec) {
+        NeAACDecClose(aac_dec);
+        aac_dec = NULL;
+    }
     if (cache_fp) {
         fclose(cache_fp);
         cache_fp = NULL;
@@ -1028,6 +1594,7 @@ cleanup:
 
     pthread_mutex_lock(&g_mp.lock);
     bool aborted_or_paused = (g_mp.stop_req || g_mp.pause_req);
+    bool is_pause = g_mp.pause_req;
     pthread_mutex_unlock(&g_mp.lock);
 
     if (upload_url[0] && cache_path[0]) {
@@ -1062,7 +1629,7 @@ cleanup:
             } else {
                 unlink(cache_path);
             }
-        } else if (!g_mp.pause_req) {
+        } else if (!is_pause) {
             PLOG_I("MUSIC-UP", "跳过上传: stream_ok=%d eof=%d abort=%d err=%d written=%llu min=%llu read=%lld/%lld",
                    stream_ok ? 1 : 0, eof ? 1 : 0, aborted_or_paused ? 1 : 0, cache_err ? 1 : 0,
                    (unsigned long long)cache_written, (unsigned long long)min_upload_bytes,
@@ -1084,13 +1651,17 @@ cleanup:
     if (g_mp.pause_req) {
         g_mp.state = MUSIC_STATE_PAUSED;
         g_mp.natural_end = false;
-    g_mp.duck_until_ms = 0;
-        PLOG_I("MUSIC", "已暂停: offset=%llu, played=%llums",
-               (unsigned long long)g_mp.resume_bytes, (unsigned long long)g_mp.played_ms);
+        g_mp.duck_until_ms = 0;
+        g_mp.m4a_resume_trk = m4a_trk;
+        m4a_trk = NULL;
+        PLOG_I("MUSIC", "已暂停: offset=%llu, sample=%u, played=%llums",
+               (unsigned long long)g_mp.resume_bytes, g_mp.m4a_resume_sample, (unsigned long long)g_mp.played_ms);
     } else {
         g_mp.natural_end = !g_mp.stop_req;
         g_mp.state = MUSIC_STATE_STOPPED;
         g_mp.resume_bytes = 0;
+        g_mp.m4a_resume_sample = 0;
+        g_mp.format = MP_FMT_UNKNOWN;
         g_mp.played_ms = 0;
         PLOG_I("MUSIC", "播放结束或已停止 (natural=%d)", g_mp.natural_end ? 1 : 0);
     }
@@ -1099,6 +1670,7 @@ cleanup:
     g_mp.pause_req = false;
     pthread_mutex_unlock(&g_mp.lock);
 
+    m4a_track_free(m4a_trk);
     return NULL;
 }
 
@@ -1193,6 +1765,10 @@ int music_player_play_url_ex(const char *url, const char *title, bool defer_star
     else
         g_mp.mime_type[0] = '\0';
     g_mp.min_upload_bytes = (min_upload_bytes > 0) ? min_upload_bytes : 409600;
+    m4a_track_free(g_mp.m4a_resume_trk);
+    g_mp.m4a_resume_trk = NULL;
+    g_mp.m4a_resume_sample = 0;
+    g_mp.format = MP_FMT_UNKNOWN;
     g_mp.resume_bytes = 0;
     g_mp.played_ms = 0;
     g_mp.defer_start = defer_start;

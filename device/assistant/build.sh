@@ -22,6 +22,29 @@ COMMON_CFLAGS="-Wall -Os -g0 -mcpu=cortex-a5 -mfloat-abi=soft -no-pie --sysroot=
 STUB_DIR="$BUILD_DIR/stubs"
 mkdir -p "$BUILD_DIR" "$STUB_DIR"
 
+FAAD2_VER="2.11.1"
+FAAD2_DIR="$BUILD_DIR/faad2-$FAAD2_VER"
+FAAD2_LIB="$LIB_DIR/libfaad.a"
+if [ ! -f "$FAAD2_LIB" ]; then
+    FAAD2_LIB="$BUILD_DIR/libfaad.a"
+    if [ ! -f "$FAAD2_LIB" ]; then
+        if [ ! -d "$FAAD2_DIR/libfaad" ]; then
+            echo "=== Downloading FAAD2 $FAAD2_VER (fixed-point AAC) ==="
+            curl -fsSL "https://github.com/knik0/faad2/archive/refs/tags/${FAAD2_VER}.tar.gz" | tar -xz -C "$BUILD_DIR"
+        fi
+        echo "=== Building fixed-point libfaad.a ==="
+        mkdir -p "$BUILD_DIR/faad2_objs"
+        FAAD_CFLAGS="-Os -g0 -mcpu=cortex-a5 -mfloat-abi=soft -no-pie --sysroot=$SYSROOT -DFIXED_POINT=1 -DHAVE_STDINT_H=1 -DHAVE_INTTYPES_H=1 -DHAVE_STRINGS_H=1 -DHAVE_MEMCPY=1 -DSTDC_HEADERS=1 -DPACKAGE_VERSION=\"$FAAD2_VER\" -I$FAAD2_DIR/include -I$FAAD2_DIR/libfaad"
+        for srcf in "$FAAD2_DIR"/libfaad/*.c; do
+            objf="$BUILD_DIR/faad2_objs/$(basename "${srcf%.c}").o"
+            $CC $FAAD_CFLAGS -c "$srcf" -o "$objf"
+        done
+        AR_BIN=${AR:-arm-buildroot-linux-uclibcgnueabi-ar}
+        $AR_BIN rcs "$FAAD2_LIB" "$BUILD_DIR"/faad2_objs/*.o
+    fi
+fi
+COMMON_CFLAGS="$COMMON_CFLAGS -I$FAAD2_DIR/include"
+
 VERSION_FILE="$PROJECT_DIR/.version"
 if [ -f "$VERSION_FILE" ]; then
     IFS='.' read -r V_MAJOR V_MINOR V_PATCH < "$VERSION_FILE"
@@ -163,6 +186,7 @@ $CC --sysroot=$SYSROOT \
     -lmbedtls -lmbedx509 -lmbedcrypto \
     -lcjson \
     -lopus \
+    "$FAAD2_LIB" \
     -lpthread -lrt -ldl -lm \
     -lapplib -lapconfig -lconfigpart -laudio_service_api -laudio_recorder -ldds \
     -Wl,--export-dynamic \
