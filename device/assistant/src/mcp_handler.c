@@ -677,6 +677,8 @@ static int exec_tool(mcp_handler_t *mcp, const char *name, const char *args_json
             snprintf(result, result_size, "missing url");
             return -1;
         }
+        PLOG_I("MUSIC-UP", "play_url参数: title='%s' upload_url='%s' min=%d mime='%s'",
+               title, upload_url[0] ? upload_url : "(none)", min_up, mime_type);
         if (music_player_play_url_ex(url, title, true, upload_url,
                                      min_up > 0 ? (uint64_t)min_up : 409600, mime_type) == 0)
         {

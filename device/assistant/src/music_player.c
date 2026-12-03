@@ -668,6 +668,7 @@ static int mp_do_upload_once(const mp_upload_task_t *task, int *http_status)
 
     mp_conn_t conn;
     if (mp_conn_open(&conn, use_ssl, host, port) != 0) {
+        PLOG_W("MUSIC-UP", "连接上传服务器失败: %s:%d (ssl=%d)", host, port, use_ssl ? 1 : 0);
         fclose(fp);
         return -2; /* 网络错误，可重试 */
     }
@@ -714,6 +715,9 @@ static int mp_do_upload_once(const mp_upload_task_t *task, int *http_status)
     if (sscanf(resp, "HTTP/%*d.%*d %d", &code) == 1) {
         *http_status = code;
         ret = 0;
+        PLOG_I("MUSIC-UP", "上传响应: status=%d raw='%.120s'", code, resp);
+    } else {
+        PLOG_W("MUSIC-UP", "上传响应解析失败: rpos=%d raw='%.120s'", rpos, resp);
     }
 
 out:
@@ -789,7 +793,10 @@ static void *mp_play_thread(void *arg)
             }
         }
         if (!cache_fp) {
-            PLOG_W("MUSIC-UP", "无法打开缓存文件 %s, 本次跳过回传", cache_path);
+            PLOG_W("MUSIC-UP", "无法打开缓存文件 %s (errno=%d), 本次跳过回传", cache_path, errno);
+        } else {
+            PLOG_I("MUSIC-UP", "开启边播边缓存: %s (offset=%llu, upload_url=%s)",
+                   cache_path, (unsigned long long)start_offset, upload_url);
         }
     }
 
@@ -1056,10 +1063,10 @@ cleanup:
                 unlink(cache_path);
             }
         } else if (!g_mp.pause_req) {
-            if (stream_ok) {
-                PLOG_I("MUSIC-UP", "音频过小(%llu <= %llu), 跳过上传",
-                       (unsigned long long)cache_written, (unsigned long long)min_upload_bytes);
-            }
+            PLOG_I("MUSIC-UP", "跳过上传: stream_ok=%d eof=%d abort=%d err=%d written=%llu min=%llu read=%lld/%lld",
+                   stream_ok ? 1 : 0, eof ? 1 : 0, aborted_or_paused ? 1 : 0, cache_err ? 1 : 0,
+                   (unsigned long long)cache_written, (unsigned long long)min_upload_bytes,
+                   st ? (long long)st->body_read : -1LL, st ? (long long)st->content_length : -1LL);
             unlink(cache_path);
         }
     }
