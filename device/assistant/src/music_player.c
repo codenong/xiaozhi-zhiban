@@ -743,11 +743,23 @@ static int mp_do_upload_once(const mp_upload_task_t *task, int *http_status)
     if (hlen <= 0 || hlen >= (int)sizeof(hdr) || mp_conn_write(&conn, hdr, (size_t)hlen) < 0)
         goto out;
 
+    uint64_t sent = 0;
+    int next_pct = 10;
     uint8_t buf[4096];
     size_t nr;
     while ((nr = fread(buf, 1, sizeof(buf), fp)) > 0) {
         if (mp_conn_write(&conn, buf, nr) < 0)
             goto out;
+        sent += (uint64_t)nr;
+        if (task->file_size > 0) {
+            int pct = (int)((sent * 100) / task->file_size);
+            if (pct >= next_pct) {
+                PLOG_I("MUSIC-UP", "上传进度: %d%% (%llu/%llu)",
+                       pct, (unsigned long long)sent,
+                       (unsigned long long)task->file_size);
+                next_pct = (pct / 10 + 1) * 10;
+            }
+        }
     }
 
     char resp[512];
