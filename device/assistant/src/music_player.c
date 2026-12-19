@@ -34,6 +34,7 @@
 #include <netdb.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <sys/statvfs.h>
 #include <arpa/inet.h>
 
 #define MP_URL_MAX          1536
@@ -42,7 +43,9 @@
 #define MP_TITLE_MAX        256
 #define MP_MAX_REDIRECTS    5
 #define MP_IN_BUF_SIZE      (32 * 1024)
-#define MP_READ_CHUNK_SIZE  (8 * 1024)
+#define MP_READ_CHUNK_SIZE       (8 * 1024)
+#define MP_MAX_CACHE_BYTES       (20ULL * 1024 * 1024) /* 单文件最大缓存/上传 20MB */
+#define MP_MIN_CACHE_FREE_BYTES  (5ULL * 1024 * 1024)  /* 缓存目录最少保留 5MB 可用空间 */
 #define MP_S32_BUF_SAMPLES  1152
 
 typedef struct {
@@ -658,6 +661,26 @@ static void mp_get_cache_dir(char *dir, size_t sz)
         snprintf(dir, sz, "/var/upgrade");
 }
 
+static uint64_t mp_dir_free_bytes(const char *dir)
+{
+    struct statvfs sv;
+    if (statvfs(dir, &sv) != 0)
+        return 0;
+    return (uint64_t)sv.f_bavail * (uint64_t)sv.f_frsize;
+}
+
+static void mp_cache_abort(FILE **cache_fp, const char *cache_path, bool *cache_err)
+{
+    if (cache_fp && *cache_fp) {
+        fclose(*cache_fp);
+        *cache_fp = NULL;
+    }
+    if (cache_path && cache_path[0])
+        unlink(cache_path);
+    if (cache_err)
+        *cache_err = true;
+}
+
 static void mp_detect_content_type(const char *mime_type, const char *url, char *out, size_t out_sz)
 {
     if (mime_type && mime_type[0]) {
@@ -1075,10 +1098,16 @@ static int mp_read_exact_cached(mp_http_stream_t *st, uint8_t *pre_buf, size_t *
         int n = mp_stream_read(st, dst + got, need - got);
         if (n <= 0) return -1;
         if (cache_fp && !(*cache_err)) {
-            if (fwrite(dst + got, 1, (size_t)n, cache_fp) != (size_t)n)
+            if (*cache_written + (uint64_t)n > MP_MAX_CACHE_BYTES) {
+                PLOG_W("MUSIC-UP", "缓存超过上限 %llu 字节，跳过上传",
+                       (unsigned long long)MP_MAX_CACHE_BYTES);
                 *cache_err = true;
-            else
+            } else if (fwrite(dst + got, 1, (size_t)n, cache_fp) != (size_t)n) {
+                PLOG_W("MUSIC-UP", "缓存写入失败(errno=%d)，跳过上传", errno);
+                *cache_err = true;
+            } else {
                 *cache_written += (uint64_t)n;
+            }
         }
         got += (size_t)n;
         *stream_pos += (uint64_t)n;
@@ -1278,20 +1307,29 @@ static void *mp_play_thread(void *arg)
     if (upload_url[0]) {
         mp_get_cache_dir(cache_dir, sizeof(cache_dir));
         snprintf(cache_path, sizeof(cache_path), "%s/.mp_cache.tmp", cache_dir);
-        if (start_offset == 0) {
-            cache_fp = fopen(cache_path, "wb");
+        uint64_t free_bytes = mp_dir_free_bytes(cache_dir);
+        if (free_bytes < MP_MIN_CACHE_FREE_BYTES) {
+            PLOG_W("MUSIC-UP", "缓存目录 %s 剩余空间不足(%llu < %llu), 本次跳过缓存与上传",
+                   cache_dir, (unsigned long long)free_bytes,
+                   (unsigned long long)MP_MIN_CACHE_FREE_BYTES);
+            cache_err = true;
         } else {
-            cache_fp = fopen(cache_path, "r+b");
-            if (cache_fp && fseek(cache_fp, (long)start_offset, SEEK_SET) != 0) {
-                fclose(cache_fp);
-                cache_fp = NULL;
+            if (start_offset == 0) {
+                cache_fp = fopen(cache_path, "wb");
+            } else {
+                cache_fp = fopen(cache_path, "r+b");
+                if (cache_fp && fseek(cache_fp, (long)start_offset, SEEK_SET) != 0) {
+                    fclose(cache_fp);
+                    cache_fp = NULL;
+                }
             }
-        }
-        if (!cache_fp) {
-            PLOG_W("MUSIC-UP", "无法打开缓存文件 %s (errno=%d), 本次跳过回传", cache_path, errno);
-        } else {
-            PLOG_I("MUSIC-UP", "开启边播边缓存: %s (offset=%llu, upload_url=%s)",
-                   cache_path, (unsigned long long)start_offset, upload_url);
+            if (!cache_fp) {
+                PLOG_W("MUSIC-UP", "无法打开缓存文件 %s (errno=%d), 本次跳过回传", cache_path, errno);
+            } else {
+                PLOG_I("MUSIC-UP", "开启边播边缓存: %s (offset=%llu, free=%lluMB, upload_url=%s)",
+                       cache_path, (unsigned long long)start_offset,
+                       (unsigned long long)(free_bytes / (1024 * 1024)), upload_url);
+            }
         }
     }
 
@@ -1311,6 +1349,24 @@ static void *mp_play_thread(void *arg)
 
     if (mp_stream_open(st, url, start_offset) != 0) {
         goto cleanup;
+    }
+
+    if (cache_fp && !cache_err && st->content_length > 0) {
+        uint64_t total_len = (uint64_t)st->content_length;
+        uint64_t need_bytes = (total_len > start_offset) ? (total_len - start_offset) : 0;
+        uint64_t free_bytes = mp_dir_free_bytes(cache_dir);
+        if (total_len > MP_MAX_CACHE_BYTES) {
+            PLOG_W("MUSIC-UP", "音频超过缓存上限(%llu > %llu), 跳过缓存与上传",
+                   (unsigned long long)total_len,
+                   (unsigned long long)MP_MAX_CACHE_BYTES);
+            mp_cache_abort(&cache_fp, cache_path, &cache_err);
+        } else if (free_bytes < need_bytes + MP_MIN_CACHE_FREE_BYTES) {
+            PLOG_W("MUSIC-UP", "磁盘剩余空间不足(free=%llu < need=%llu + reserve=%llu), 跳过缓存与上传",
+                   (unsigned long long)free_bytes,
+                   (unsigned long long)need_bytes,
+                   (unsigned long long)MP_MIN_CACHE_FREE_BYTES);
+            mp_cache_abort(&cache_fp, cache_path, &cache_err);
+        }
     }
 
     if (start_offset > 0 && st->status_code == 200) {
@@ -1336,10 +1392,16 @@ static void *mp_play_thread(void *arg)
                 break;
             }
             if (cache_fp && !cache_err) {
-                if (fwrite(in_buf + in_bytes, 1, (size_t)n, cache_fp) != (size_t)n)
-                    cache_err = true;
-                else
+                if (cache_written + (uint64_t)n > MP_MAX_CACHE_BYTES) {
+                    PLOG_W("MUSIC-UP", "缓存超过上限 %llu 字节，停止缓存并跳过上传",
+                           (unsigned long long)MP_MAX_CACHE_BYTES);
+                    mp_cache_abort(&cache_fp, cache_path, &cache_err);
+                } else if (fwrite(in_buf + in_bytes, 1, (size_t)n, cache_fp) != (size_t)n) {
+                    PLOG_W("MUSIC-UP", "缓存写入失败(errno=%d)，停止缓存并跳过上传", errno);
+                    mp_cache_abort(&cache_fp, cache_path, &cache_err);
+                } else {
                     cache_written += (uint64_t)n;
+                }
             }
             in_bytes += (size_t)n;
         }
@@ -1471,10 +1533,16 @@ static void *mp_play_thread(void *arg)
                                 }
                                 if (rn < 0) break;
                                 if (cache_fp && !cache_err) {
-                                    if (fwrite(tail_buf, 1, (size_t)rn, cache_fp) != (size_t)rn)
-                                        cache_err = true;
-                                    else
+                                    if (cache_written + (uint64_t)rn > MP_MAX_CACHE_BYTES) {
+                                        PLOG_W("MUSIC-UP", "缓存超过上限 %llu 字节，停止缓存并跳过上传",
+                                               (unsigned long long)MP_MAX_CACHE_BYTES);
+                                        mp_cache_abort(&cache_fp, cache_path, &cache_err);
+                                    } else if (fwrite(tail_buf, 1, (size_t)rn, cache_fp) != (size_t)rn) {
+                                        PLOG_W("MUSIC-UP", "缓存写入失败(errno=%d)，停止缓存并跳过上传", errno);
+                                        mp_cache_abort(&cache_fp, cache_path, &cache_err);
+                                    } else {
                                         cache_written += (uint64_t)rn;
+                                    }
                                 }
                             }
                         }
@@ -1496,10 +1564,16 @@ static void *mp_play_thread(void *arg)
                 int n = mp_stream_read(st, in_buf + in_bytes, MP_IN_BUF_SIZE - in_bytes);
                 if (n > 0) {
                     if (cache_fp && !cache_err) {
-                        if (fwrite(in_buf + in_bytes, 1, (size_t)n, cache_fp) != (size_t)n)
-                            cache_err = true;
-                        else
+                        if (cache_written + (uint64_t)n > MP_MAX_CACHE_BYTES) {
+                            PLOG_W("MUSIC-UP", "缓存超过上限 %llu 字节，停止缓存并跳过上传",
+                                   (unsigned long long)MP_MAX_CACHE_BYTES);
+                            mp_cache_abort(&cache_fp, cache_path, &cache_err);
+                        } else if (fwrite(in_buf + in_bytes, 1, (size_t)n, cache_fp) != (size_t)n) {
+                            PLOG_W("MUSIC-UP", "缓存写入失败(errno=%d)，停止缓存并跳过上传", errno);
+                            mp_cache_abort(&cache_fp, cache_path, &cache_err);
+                        } else {
                             cache_written += (uint64_t)n;
+                        }
                     }
                     in_bytes += (size_t)n;
                     stream_retries = 0;
