@@ -10,6 +10,7 @@
  */
 
 #include "watchdog.h"
+#include "music_player.h"
 #include "xiaozhi_config.h"
 #include "plog.h"
 #include "reverse/applib_api.h"
@@ -137,6 +138,16 @@ void watchdog_feed(watchdog_t *wd)
         uint32_t timeout = wd->timeout_ms > 0 ? wd->timeout_ms : WD_TIMEOUT_ACTIVE;
         /* 更新心跳截止时间戳（偏移0x70处） */
         *(uint64_t *)((char *)wd->sair_app_info + 0x70) = now_ms + timeout;
+        /* 播放音乐期间禁止系统自动待机/关机（app_info_t +0x7A / +0x7B） */
+        uint8_t forbid = music_player_is_playing() ? 1 : 0;
+        uint8_t *forbid_a = (uint8_t *)wd->sair_app_info + 0x7A;
+        uint8_t *forbid_b = (uint8_t *)wd->sair_app_info + 0x7B;
+        if (*forbid_a != forbid || *forbid_b != forbid)
+        {
+            *forbid_a = forbid;
+            *forbid_b = forbid;
+            PLOG_I("WD", "自动待机禁令已%s (music_playing=%d)", forbid ? "开启" : "解除", forbid);
+        }
         __sync_synchronize(); /* 内存屏障，确保写入可见 */
         wd->feed_fail_count = 0;
     }
