@@ -50,6 +50,7 @@
 #include "watchdog.h"
 #include "use_limit.h"
 #include "display_ctrl.h"
+#include "idle_clock.h"
 #include "music_player.h"
 #include "reminder.h"
 #include "audioproc.h"
@@ -2328,6 +2329,7 @@ static void on_state_changed(xiaozhi_state_t from, xiaozhi_state_t to, void *use
         PLOG_I("STATE", "Idle: 等待唤醒");
         watchdog_set_timeout(&app->watchdog, WD_TIMEOUT_IDLE);
         display_ctrl_set_session(0);          /* 会话域息屏: 会话结束恢复亮屏 */
+        idle_clock_set_session(0);
         app->reminder_session_active = 0;
         app->resume_story_after_reminder = 0;
         app->tts_suspended = 0;
@@ -2400,6 +2402,7 @@ static void on_state_changed(xiaozhi_state_t from, xiaozhi_state_t to, void *use
         if (music_player_is_playing()) music_player_pause();
         watchdog_set_timeout(&app->watchdog, WD_TIMEOUT_ACTIVE);
         display_ctrl_set_session(1);          /* 会话域息屏管理开始计时 */
+        idle_clock_set_session(1);
         if (protocol_handler_is_connected(&app->proto))
         {
             if (app->listening_mode == LISTENING_MODE_REALTIME && from == kStateSpeaking && app->start_listening_sent)
@@ -3459,6 +3462,7 @@ int main(int argc, char *argv[])
     /* 注册IPC消息分发器 */
     use_limit_init();          /* 每日使用时长(§四) */
     display_ctrl_start();      /* 会话域息屏管理器(§八需求③) */
+    idle_clock_start();        /* 待机时间与天气常显 UI */
     music_player_init();
     reminder_init();
     tls_dns_cache_load_config(); /* DNS 缓存时长(面板可热更新) */

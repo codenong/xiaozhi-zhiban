@@ -29,6 +29,12 @@ typedef struct {
     char client_id[128];
     char mcp_endpoint[256];
 
+    /* [display] */
+    int  idle_clock_always_on;
+    int  idle_clock_min_brightness;
+    char idle_clock_theme[16];
+    char weather_city[64];
+
     /* [system] */
     int  boot_push_disable;
     int  rec_dump;
@@ -52,6 +58,11 @@ static void set_defaults(ini_cfg_data_t *c)
     c->agc_max_gain_q8 = 896;   /* 3.50x */
     c->music_duck_gate = 200;
     c->music_grace_sec = 10;
+
+    /* [display] */
+    c->idle_clock_always_on      = 1;   /* 默认一直显示 */
+    c->idle_clock_min_brightness = 60;  /* 0~900 范围 */
+    snprintf(c->idle_clock_theme, sizeof(c->idle_clock_theme), "dark");
 
     /* [system] */
     c->boot_push_disable = 0;
@@ -169,6 +180,24 @@ static void apply_kv(ini_cfg_data_t *c, const char *sec, const char *key, const 
         else if (strcmp(key, "mcp_endpoint") == 0)
             snprintf(c->mcp_endpoint, sizeof(c->mcp_endpoint), "%s", val);
     }
+    else if (strcmp(sec, "display") == 0)
+    {
+        if (strcmp(key, "idle_clock_always_on") == 0)
+            c->idle_clock_always_on = parse_bool_int(val, c->idle_clock_always_on);
+        else if (strcmp(key, "idle_clock_min_brightness") == 0 && val[0])
+        {
+            int v = atoi(val);
+            if (v >= 1 && v <= 900) c->idle_clock_min_brightness = v;
+        }
+        else if (strcmp(key, "idle_clock_theme") == 0 && val[0])
+        {
+            if (strcasecmp(val, "light") == 0 || strcasecmp(val, "dark") == 0)
+                snprintf(c->idle_clock_theme, sizeof(c->idle_clock_theme), "%s",
+                         strcasecmp(val, "light") == 0 ? "light" : "dark");
+        }
+        else if (strcmp(key, "weather_city") == 0)
+            snprintf(c->weather_city, sizeof(c->weather_city), "%s", val);
+    }
     else if (strcmp(sec, "system") == 0)
     {
         if (strcmp(key, "boot_push_disable") == 0)
@@ -267,6 +296,16 @@ static void write_default_ini(void)
             "ws_url =\n"
             "client_id =\n"
             "mcp_endpoint =\n"
+            "\n"
+            "[display]\n"
+            "# 待机是否一直显示时间与天气 (1=常显并降到最小亮度, 0=关闭)，热生效\n"
+            "idle_clock_always_on = 1\n"
+            "# 待机界面主题 (dark=深色, light=亮色; 默认 dark)，热生效\n"
+            "idle_clock_theme = dark\n"
+            "# 待机常显最小背光亮度 (1~900, 默认60)，热生效\n"
+            "idle_clock_min_brightness = 60\n"
+            "# 天气城市名 (留空自动按 IP 定位, 例如 Beijing/Shanghai)，热生效\n"
+            "weather_city =\n"
             "\n"
             "[system]\n"
             "# 抑制原厂开机广告推送 (0=不抑制, 1=抑制)，重启生效\n"
@@ -511,6 +550,32 @@ bool ini_cfg_get_mcp_endpoint(char *buf, size_t size)
 int ini_cfg_get_boot_push_disable(void)
 {
     return g_cfg.boot_push_disable;
+}
+
+int ini_cfg_get_idle_clock_always_on(void)
+{
+    return g_cfg.idle_clock_always_on;
+}
+
+int ini_cfg_get_idle_clock_min_brightness(void)
+{
+    return g_cfg.idle_clock_min_brightness;
+}
+
+void ini_cfg_get_idle_clock_theme(char *buf, size_t size)
+{
+    if (!buf || size == 0) return;
+    pthread_mutex_lock(&g_ini_lock);
+    snprintf(buf, size, "%s", g_cfg.idle_clock_theme[0] ? g_cfg.idle_clock_theme : "dark");
+    pthread_mutex_unlock(&g_ini_lock);
+}
+
+void ini_cfg_get_weather_city(char *buf, size_t size)
+{
+    if (!buf || size == 0) return;
+    pthread_mutex_lock(&g_ini_lock);
+    snprintf(buf, size, "%s", g_cfg.weather_city);
+    pthread_mutex_unlock(&g_ini_lock);
 }
 
 int ini_cfg_get_rec_dump(void)

@@ -147,6 +147,8 @@ echo "[19f] Compiling reminder.o"
 $CC $COMMON_CFLAGS -c "$PROJECT_DIR/src/reminder.c" -o "$BUILD_DIR/reminder.o"
 echo "[19g] Compiling ini_config.o"
 $CC $COMMON_CFLAGS -c "$PROJECT_DIR/src/ini_config.c" -o "$BUILD_DIR/ini_config.o"
+echo "[19h] Compiling idle_clock.o"
+$CC $COMMON_CFLAGS -c "$PROJECT_DIR/src/idle_clock.c" -o "$BUILD_DIR/idle_clock.o"
 
 echo "Linking sair"
 $CC --sysroot=$SYSROOT \
@@ -180,6 +182,7 @@ $CC --sysroot=$SYSROOT \
     $BUILD_DIR/music_player.o \
     $BUILD_DIR/reminder.o \
     $BUILD_DIR/ini_config.o \
+    $BUILD_DIR/idle_clock.o \
     -L$STUB_DIR \
     -L$LIB_DIR \
     -L$SYSROOT/usr/lib \

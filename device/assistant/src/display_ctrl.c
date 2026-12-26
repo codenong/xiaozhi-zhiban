@@ -3,6 +3,7 @@
  * @brief 会话域背光/息屏管理器实现（见 display_ctrl.h）
  */
 #include "display_ctrl.h"
+#include "ini_config.h"
 #include "plog.h"
 
 #include "applib_api.h"          /* get_config_int */
@@ -124,7 +125,8 @@ static void *dc_thread_func(void *arg)
          * 原 500ms 常驻空转=每秒2次无谓唤醒, 7x24 打断深睡驻留) */
         int idle = (g_dc.interval_sec <= 0 || !g_dc.session_active || g_dc.screen_off);
         usleep((idle ? 5000 : POLL_INTERVAL_MS) * 1000);
-        if (g_dc.interval_sec > 0 && g_dc.session_active && !g_dc.screen_off &&
+        if (!ini_cfg_get_idle_clock_always_on() &&
+            g_dc.interval_sec > 0 && g_dc.session_active && !g_dc.screen_off &&
             now_ms() - g_dc.last_activity_ms >= (uint64_t)g_dc.interval_sec * 1000u)
         {
             screen_off_apply();

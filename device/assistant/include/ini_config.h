@@ -34,6 +34,12 @@ bool ini_cfg_get_ws_url(char *buf, size_t size);
 bool ini_cfg_get_client_id(char *buf, size_t size);
 bool ini_cfg_get_mcp_endpoint(char *buf, size_t size);
 
+/* [display] */
+int  ini_cfg_get_idle_clock_always_on(void);
+int  ini_cfg_get_idle_clock_min_brightness(void);
+void ini_cfg_get_idle_clock_theme(char *buf, size_t size);
+void ini_cfg_get_weather_city(char *buf, size_t size);
+
 /* [system] */
 int  ini_cfg_get_boot_push_disable(void);
 int  ini_cfg_get_rec_dump(void);
